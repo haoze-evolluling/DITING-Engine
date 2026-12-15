@@ -144,7 +144,7 @@ impl UpstreamTrust {
 
 impl Default for UpstreamTrust {
     fn default() -> Self {
-        Self::platform()
+        Self::bundled()
     }
 }
 

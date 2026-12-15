@@ -2,7 +2,7 @@
 use std::error::Error;
 use std::io;
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,12 +80,26 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let upstream = UdpSocket::bind("127.0.0.1:0")?;
-    upstream.set_read_timeout(Some(WAIT))?;
+    upstream.set_read_timeout(Some(Duration::from_millis(100)))?;
     let address = upstream.local_addr()?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
     let worker = std::thread::spawn(move || -> io::Result<()> {
         let mut buffer = [0u8; 4096];
-        for _ in 0..2 {
-            let (read, peer) = upstream.recv_from(&mut buffer)?;
+        let mut answered = [false, false];
+        while !(answered[0] && answered[1]) && !worker_stop.load(Ordering::Acquire) {
+            let (read, peer) = match upstream.recv_from(&mut buffer) {
+                Ok(received) => received,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let query = ParsedMessage::parse(&buffer[..read]).ok_or_else(invalid_message)?;
             let name = &query.questions.first().ok_or_else(invalid_message)?.name;
             let answer = MessageBuilder::reply_to(&buffer[..read])
@@ -95,6 +109,11 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 .finish()
                 .ok_or_else(invalid_message)?;
             upstream.send_to(&answer, peer)?;
+            match query.id {
+                1 => answered[0] = true,
+                2 => answered[1] = true,
+                _ => {}
+            }
         }
         Ok(())
     });
@@ -103,6 +122,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
     let result = exercise(&engine, &address.to_string());
     // Sessions retain an Arc, so stop before releasing the last host reference.
     engine.stop();
+    stop.store(true, Ordering::Release);
     let served = worker
         .join()
         .map_err(|_| io::Error::other("upstream panicked"))?;

@@ -8,7 +8,7 @@ mod resolve;
 mod runtime;
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use diting_connlog_core::ConnLogDedup;
@@ -39,21 +39,22 @@ pub trait TrafficSink: Send + Sync + 'static {
     fn tick(&self, payload: &[u8]);
 }
 
-struct EngineRuntime(Option<Runtime>);
+struct EngineRuntime(OnceLock<Runtime>);
 
 impl EngineRuntime {
     fn new() -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("diting-engine")
-            .enable_all()
-            .build()
-            .expect("the engine runtime must start");
-        Self(Some(runtime))
+        Self(OnceLock::new())
     }
 
     fn handle(&self) -> &Runtime {
-        self.0.as_ref().expect("the engine runtime is alive")
+        self.0.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("diting-engine")
+                .enable_all()
+                .build()
+                .expect("the engine runtime must start")
+        })
     }
 }
 
@@ -226,6 +227,14 @@ impl Engine {
 
     pub fn protector(&self) -> ProtectorHandle {
         self.protector.clone()
+    }
+
+    pub fn stats(&self) -> Arc<StatsStore> {
+        Arc::clone(&self.stats)
+    }
+
+    pub fn bootstrap(&self) -> Arc<Bootstrap> {
+        Arc::clone(&self.bootstrap)
     }
 
     pub fn outbound(&self) -> Outbound {
