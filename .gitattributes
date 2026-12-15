@@ -1,0 +1,10 @@
+*.sh      text eol=lf
+*.service text eol=lf
+*.init    text eol=lf
+
+*.bat     text eol=crlf
+*.cmd     text eol=crlf
+
+*.crt     text eol=lf
+*.key     text eol=lf
+*.pem     text eol=lf
