@@ -1,12 +1,12 @@
-# Diting Core
+# DITING-Engine
 
-Diting's platform-neutral Rust networking core. The workspace contains diting-runtime and its shared DNS, resolver, proxy, policy, certificate, MITM, flow, telemetry, and support crates. Android JNI and TUN adapters and desktop operating-system integrations remain in the DITING application repository.
+DITING-Engine is Diting's platform-neutral Rust networking core. The workspace contains diting-runtime and its shared DNS, resolver, proxy, policy, certificate, MITM, flow, telemetry, and support crates. Android JNI and TUN adapters and desktop operating-system integrations remain in the DITING application repository.
 
 ## Use from a Rust application
 
 Add this dependency to Cargo.toml:
 
-diting-runtime = { git = "https://github.com/haoze-evolluling/diting-core", branch = "main" }
+diting-runtime = { git = "https://github.com/haoze-evolluling/DITING-Engine", branch = "main" }
 
 Pin a commit with rev when an application needs a reproducible dependency update. Cargo fetches this repository as one Git source; the runtime's sibling core crates are resolved from the same checkout.
 
