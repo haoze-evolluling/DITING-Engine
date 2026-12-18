@@ -15,6 +15,7 @@ use sec1::{EcParameters, EcPrivateKey};
 use x509_cert::attr::AttributeTypeAndValue;
 use x509_cert::builder::profile::BuilderProfile;
 use x509_cert::builder::{Builder, CertificateBuilder};
+use x509_cert::ext::pkix::certpolicy::{CertificatePolicies, PolicyInformation};
 use x509_cert::ext::pkix::name::{GeneralName, GeneralNames};
 use x509_cert::ext::pkix::{
     AuthorityKeyIdentifier, BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages,
@@ -153,6 +154,18 @@ impl CertAuthority {
     }
 
     pub fn issue(&self, host: &str, now_unix: i64) -> Result<IssuedLeaf, String> {
+        self.issue_with_policies(host, now_unix, &[])
+    }
+
+    /// Issues a leaf carrying the given certificate policy OIDs. Production
+    /// callers use [`issue`]; this is useful for interoperability fixtures such
+    /// as extended-validation origins.
+    pub fn issue_with_policies(
+        &self,
+        host: &str,
+        now_unix: i64,
+        policy_oids: &[&str],
+    ) -> Result<IssuedLeaf, String> {
         let not_after_unix = now_unix
             .checked_add(LEAF_VALIDITY_AFTER_SECS)
             .ok_or_else(|| format!("sign leaf cert for {host}: time overflows"))?;
@@ -203,6 +216,21 @@ impl CertAuthority {
         builder
             .add_extension(&SubjectAltName(dns_names))
             .map_err(|err| format!("sign leaf cert for {host}: {err}"))?;
+        if !policy_oids.is_empty() {
+            let mut policies = Vec::with_capacity(policy_oids.len());
+            for oid in policy_oids {
+                let policy_identifier = ObjectIdentifier::new(oid).map_err(|err| {
+                    format!("sign leaf cert for {host}: invalid policy {oid:?}: {err}")
+                })?;
+                policies.push(PolicyInformation {
+                    policy_identifier,
+                    policy_qualifiers: None,
+                });
+            }
+            builder
+                .add_extension(&CertificatePolicies(policies))
+                .map_err(|err| format!("sign leaf cert for {host}: {err}"))?;
+        }
 
         let leaf = builder
             .build::<_, DerSignature<NistP256>>(&self.ca_signing)
@@ -217,6 +245,11 @@ impl CertAuthority {
             key_pem: sec1_pem(&self.leaf_secret)?,
             not_after_unix,
         })
+    }
+
+    /// PEM of the shared leaf key used to sign every leaf certificate.
+    pub fn leaf_key_pem(&self) -> Result<String, String> {
+        sec1_pem(&self.leaf_secret)
     }
 
     pub fn ca_pem(&self) -> &str {
@@ -255,6 +288,9 @@ impl CertAuthority {
 }
 
 pub fn dns_names(host: &str) -> Result<GeneralNames, String> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![GeneralName::from(ip)]);
+    }
     let mut names = Vec::with_capacity(2);
     names.push(GeneralName::DnsName(Ia5String::new(host).map_err(
         |_| format!("{host:?} cannot be encoded as an IA5String"),

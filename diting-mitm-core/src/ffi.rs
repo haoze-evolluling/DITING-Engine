@@ -3,7 +3,7 @@
 use diting_ffi_core::{free_owned, text_argument as text, write_owned as write_payload};
 
 use crate::filter::{FailureReport, Filter};
-use crate::payload::encode_report;
+use crate::payload::{encode_diagnostics, encode_host_list_update, encode_report};
 
 pub const ABI_VERSION: u32 = 1;
 
@@ -73,6 +73,62 @@ pub unsafe extern "C" fn diting_mitm_set_bypass_rules(
         return 0;
     };
     filter.set_bypass_rules(text) as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn diting_mitm_set_host_list(
+    handle: *const Filter,
+    content: *const u8,
+    length: usize,
+) -> u32 {
+    let (Some(filter), Some(content)) = (handle.as_ref(), text(content, length)) else {
+        return 0;
+    };
+    filter.set_host_list(content).unwrap_or(0) as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn diting_mitm_set_host_list_detailed(
+    handle: *const Filter,
+    content: *const u8,
+    length: usize,
+    payload_out: *mut *mut u8,
+    payload_len: *mut usize,
+) -> u32 {
+    if payload_out.is_null() || payload_len.is_null() {
+        return 0;
+    }
+    let update = match (handle.as_ref(), text(content, length)) {
+        (Some(filter), Some(content)) => filter.set_host_list_detailed(content),
+        _ => {
+            write_payload(Vec::new(), payload_out, payload_len);
+            return 0;
+        }
+    };
+    let accepted = update.accepted.min(u32::MAX as usize) as u32;
+    write_payload(encode_host_list_update(&update), payload_out, payload_len);
+    accepted
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn diting_mitm_diagnostics(
+    handle: *const Filter,
+    payload_out: *mut *mut u8,
+    payload_len: *mut usize,
+) -> u32 {
+    if payload_out.is_null() || payload_len.is_null() {
+        return 0;
+    }
+    let Some(filter) = handle.as_ref() else {
+        write_payload(Vec::new(), payload_out, payload_len);
+        return 0;
+    };
+    write_payload(
+        encode_diagnostics(&filter.diagnostics()),
+        payload_out,
+        payload_len,
+    );
+    1
 }
 
 #[no_mangle]

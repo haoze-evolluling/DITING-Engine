@@ -115,6 +115,7 @@ pub struct Engine {
     full: Mutex<Option<Session>>,
     ticker: Mutex<Option<Arc<AtomicBool>>>,
     mitm: Arc<crate::mitm::MitmState>,
+    buffers: Arc<crate::buffer_pool::BufferPool>,
 }
 
 impl Engine {
@@ -199,7 +200,12 @@ impl Engine {
             full: Mutex::new(None),
             ticker: Mutex::new(None),
             mitm: Arc::new(crate::mitm::MitmState::new()),
+            buffers: Arc::new(crate::buffer_pool::BufferPool::new()),
         }
+    }
+
+    pub fn buffer_pool(&self) -> Arc<crate::buffer_pool::BufferPool> {
+        Arc::clone(&self.buffers)
     }
 
     pub fn cache(&self) -> &DnsCache {

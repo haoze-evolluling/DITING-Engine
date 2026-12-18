@@ -48,3 +48,12 @@ strip = "symbols"
 lto = true
 codegen-units = 1
 opt-level = "s"
+
+# Measured decision (docs/performance.md): raising the whole runtime stack to
+# opt-level 3 grew the release benchmark binary by ~42% without a reproducible
+# throughput gain, while the compiled request-rule index is a small hot crate
+# that benefits measurably from opt-level 3 with a negligible size cost.
+[profile.release.package.diting-request-core]
+opt-level = 3
+
+

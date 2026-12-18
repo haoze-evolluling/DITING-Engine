@@ -15,8 +15,24 @@ use tokio::io::{AsyncRead, BufReader, ReadBuf};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::mitm::http::{BoxError, ResponseBody};
+use crate::mitm::limits::{limited_response_body, TransformPermit};
 
 pub const READ_CHUNK: usize = 16 * 1024;
+
+#[derive(Clone, Copy)]
+pub struct InjectLimits {
+    pub max_raw_bytes: usize,
+    pub max_decompressed_bytes: usize,
+}
+
+impl InjectLimits {
+    pub fn unbounded() -> InjectLimits {
+        InjectLimits {
+            max_raw_bytes: usize::MAX,
+            max_decompressed_bytes: usize::MAX,
+        }
+    }
+}
 
 pub fn request_accepts_html(accept: &str) -> bool {
     accept.to_ascii_lowercase().contains("text/html")
@@ -41,12 +57,34 @@ pub fn passthrough(upstream: Response<Incoming>) -> Response<ResponseBody> {
     Response::from_parts(parts, passthrough_body(body))
 }
 
+pub fn passthrough_limited(
+    upstream: Response<Incoming>,
+    max_bytes: usize,
+) -> Response<ResponseBody> {
+    let (parts, body) = upstream.into_parts();
+    let body = limited_response_body(
+        passthrough_body(body),
+        max_bytes,
+        "response body exceeds limit",
+    );
+    Response::from_parts(parts, body)
+}
+
 fn passthrough_body(body: Incoming) -> ResponseBody {
     body.map_err(|error| -> BoxError { Box::new(error) })
         .boxed_unsync()
 }
 
 pub async fn inject_html(upstream: Response<Incoming>, link: &str) -> Response<ResponseBody> {
+    inject_html_limited(upstream, link, InjectLimits::unbounded(), None).await
+}
+
+pub async fn inject_html_limited(
+    upstream: Response<Incoming>,
+    link: &str,
+    limits: InjectLimits,
+    permit: Option<TransformPermit>,
+) -> Response<ResponseBody> {
     let (mut parts, body) = upstream.into_parts();
     let encoding = parts
         .headers
@@ -56,13 +94,21 @@ pub async fn inject_html(upstream: Response<Incoming>, link: &str) -> Response<R
         .unwrap_or_default();
 
     if !matches!(encoding.as_str(), "" | "identity" | "gzip" | "deflate") {
-        return Response::from_parts(parts, passthrough_body(body));
+        let body = limited_response_body(
+            passthrough_body(body),
+            limits.max_raw_bytes,
+            "response body exceeds limit",
+        );
+        return Response::from_parts(parts, body);
     }
 
     let reader: Box<dyn AsyncRead + Send + Unpin> = match encoding.as_str() {
-        "gzip" => Box::new(GzipDecoder::new(BufReader::new(body_reader(body)))),
+        "gzip" => Box::new(GzipDecoder::new(BufReader::new(body_reader(
+            body,
+            limits.max_raw_bytes,
+        )))),
         "deflate" => {
-            let mut buffered = BufReader::new(body_reader(body));
+            let mut buffered = BufReader::new(body_reader(body, limits.max_raw_bytes));
             let head = match tokio::io::AsyncBufReadExt::fill_buf(&mut buffered).await {
                 Ok(head) => head.to_vec(),
                 Err(_) => Vec::new(),
@@ -73,7 +119,7 @@ pub async fn inject_html(upstream: Response<Incoming>, link: &str) -> Response<R
                 Box::new(DeflateDecoder::new(buffered))
             }
         }
-        _ => Box::new(body_reader(body)),
+        _ => Box::new(body_reader(body, limits.max_raw_bytes)),
     };
 
     parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -82,18 +128,76 @@ pub async fn inject_html(upstream: Response<Incoming>, link: &str) -> Response<R
     parts.headers.remove("content-security-policy");
     parts.headers.remove("content-security-policy-report-only");
 
-    let reader = InjectingReader::new(reader, Injector::new(link.as_bytes().to_vec()));
+    let reader = InjectingReader::with_limit(
+        reader,
+        Injector::new(link.as_bytes().to_vec()),
+        limits.max_decompressed_bytes,
+    );
     let stream = ReaderStream::new(reader).map(|item| {
         item.map(Frame::data)
             .map_err(|error| -> BoxError { Box::new(error) })
     });
-    Response::from_parts(parts, StreamBody::new(stream).boxed_unsync())
+    let body: ResponseBody = StreamBody::new(stream).boxed_unsync();
+    let body = match permit {
+        Some(permit) => PermitBody {
+            inner: body,
+            _permit: permit,
+        }
+        .boxed_unsync(),
+        None => body,
+    };
+    Response::from_parts(parts, body)
+}
+
+struct PermitBody {
+    inner: ResponseBody,
+    _permit: TransformPermit,
+}
+
+impl hyper::body::Body for PermitBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 fn body_reader(
     body: Incoming,
+    max_raw_bytes: usize,
 ) -> StreamReader<impl futures_util::Stream<Item = io::Result<Bytes>>, Bytes> {
-    let stream = BodyExt::into_data_stream(body).map(|item| item.map_err(io::Error::other));
+    let stream = BodyExt::into_data_stream(body)
+        .map(|item| item.map_err(io::Error::other))
+        .scan(0usize, move |total, item| {
+            let result = match item {
+                Ok(bytes) => {
+                    *total = total.saturating_add(bytes.len());
+                    if *total > max_raw_bytes {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "response body exceeds limit",
+                        ))
+                    } else {
+                        Ok(bytes)
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            std::future::ready(Some(result))
+        });
     StreamReader::new(stream)
 }
 
@@ -113,10 +217,16 @@ pub struct InjectingReader<R> {
     pending_at: usize,
     scratch: Vec<u8>,
     done: bool,
+    read_total: usize,
+    max_bytes: usize,
 }
 
 impl<R> InjectingReader<R> {
     pub fn new(inner: R, injector: Injector) -> InjectingReader<R> {
+        InjectingReader::with_limit(inner, injector, usize::MAX)
+    }
+
+    pub fn with_limit(inner: R, injector: Injector, max_bytes: usize) -> InjectingReader<R> {
         InjectingReader {
             inner,
             injector,
@@ -124,6 +234,8 @@ impl<R> InjectingReader<R> {
             pending_at: 0,
             scratch: vec![0; READ_CHUNK],
             done: false,
+            read_total: 0,
+            max_bytes,
         }
     }
 
@@ -182,6 +294,15 @@ impl<R: AsyncRead + Unpin> AsyncRead for InjectingReader<R> {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(())) => chunk.filled().len(),
             };
+            if n > 0 {
+                this.read_total = this.read_total.saturating_add(n);
+                if this.read_total > this.max_bytes {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "decompressed response exceeds limit",
+                    )));
+                }
+            }
 
             let upstream = if n == 0 {
                 Upstream::EOF
@@ -268,6 +389,23 @@ mod tests {
         expected.extend_from_slice(b"<head><link rel=test></head><body>tail</body>");
         assert_eq!(out, expected);
         assert_eq!(reader.injector.pending_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn an_injection_reader_errors_when_the_decompressed_budget_is_exceeded() {
+        let page = vec![b'a'; READ_CHUNK + 8];
+        let reader = Fragmented::new(vec![page], usize::MAX);
+        let mut reader = InjectingReader::with_limit(
+            reader,
+            Injector::new(b"<link rel=test>".to_vec()),
+            READ_CHUNK,
+        );
+        let mut out = Vec::new();
+        let error = reader
+            .read_to_end(&mut out)
+            .await
+            .expect_err("an oversized decoded stream fails");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
     struct Fragmented {

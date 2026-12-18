@@ -4,7 +4,7 @@ pub mod payload;
 pub mod tls;
 
 pub use http::{go_trim_space_bytes, looks_like_http_request, parse_http_host};
-pub use tls::parse_client_hello_sni;
+pub use tls::{parse_client_hello, parse_client_hello_sni, ClientHelloInfo, ClientHelloParse};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -33,9 +33,13 @@ pub struct Sniffed {
 
 pub fn classify(data: &[u8]) -> Sniffed {
     if data.len() >= 3 && data[0] == 0x16 && data[1] == 0x03 {
+        let host = match parse_client_hello(data) {
+            ClientHelloParse::Complete(info) => info.server_name,
+            _ => Vec::new(),
+        };
         return Sniffed {
             kind: Kind::Tls,
-            host: parse_client_hello_sni(data).to_vec(),
+            host,
         };
     }
     if looks_like_http_request(data) {

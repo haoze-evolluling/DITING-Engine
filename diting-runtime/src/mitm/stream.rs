@@ -1,18 +1,24 @@
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::engine::Engine;
 use crate::netstack::TcpKey;
 use crate::tunnel::dnsflow::Inbound;
 use crate::tunnel::queue::{Event, Events};
+use crate::tunnel::writeback::MAX_PENDING_WRITE;
 
-pub const PEEK_SIZE: usize = 4 * 1024;
+pub const PEEK_SIZE: usize = diting_sniffer_core::tls::MAX_CLIENT_HELLO_SIZE;
+pub const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PEEK_TIMEOUT: Duration = Duration::from_secs(10);
+
+type CreditAcquire =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
 
 pub struct ClientStream {
     key: TcpKey,
@@ -26,6 +32,9 @@ pub struct ClientStream {
     pending_at: usize,
     eof: bool,
     closed_write: bool,
+    credit: Arc<Semaphore>,
+    pending_acquire: Option<CreditAcquire>,
+    pending_len: usize,
 }
 
 impl ClientStream {
@@ -48,7 +57,16 @@ impl ClientStream {
             pending_at: 0,
             eof: false,
             closed_write: false,
+            credit: Arc::new(Semaphore::new(MAX_PENDING_WRITE)),
+            pending_acquire: None,
+            pending_len: 0,
         }
+    }
+
+    /// Shared write credit; `WriteBacklog` releases permits as bytes reach the
+    /// stack, bounding the MITM write queue under a slow client.
+    pub fn credit(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.credit)
     }
 
     pub async fn peek(&mut self, timeout: Duration) -> Vec<u8> {
@@ -57,10 +75,13 @@ impl ClientStream {
         }
         let first = match tokio::time::timeout(timeout, self.rx.recv()).await {
             Ok(Some(Inbound::Data(data))) => data,
-            Ok(Some(Inbound::Eof)) | Ok(None) | Err(_) => {
+            Ok(Some(Inbound::Eof)) | Ok(None) => {
                 self.eof = true;
                 return Vec::new();
             }
+            // A timeout is not end of stream: the client may still send its
+            // first byte, and the stream must remain usable afterwards.
+            Err(_) => return Vec::new(),
         };
         self.take_peeked(first);
         while self.peeked.len() < PEEK_SIZE {
@@ -76,15 +97,53 @@ impl ClientStream {
         self.peeked.clone()
     }
 
+    /// Extend the peek buffer until the ClientHello is complete or the bounded
+    /// parser can no longer accept more data. Bytes remain available to reads.
+    pub async fn peek_client_hello(&mut self, timeout: Duration) -> Vec<u8> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match diting_sniffer_core::parse_client_hello(&self.peeked) {
+                diting_sniffer_core::ClientHelloParse::Complete(_)
+                | diting_sniffer_core::ClientHelloParse::Invalid => break,
+                diting_sniffer_core::ClientHelloParse::NeedAtLeast(_) => {}
+            }
+            if self.peeked.len() >= PEEK_SIZE || self.eof {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.rx.recv()).await {
+                Ok(Some(Inbound::Data(data))) => self.take_peeked(data),
+                Ok(Some(Inbound::Eof)) | Ok(None) => {
+                    self.eof = true;
+                    break;
+                }
+                // Keep every byte already peeked for a lossless replay when
+                // the ClientHello does not finish within its budget.
+                Err(_) => break,
+            }
+        }
+        self.peeked.clone()
+    }
+
     fn take_peeked(&mut self, data: Vec<u8>) {
         let room = PEEK_SIZE.saturating_sub(self.peeked.len());
         let take = data.len().min(room);
         self.peeked.extend_from_slice(&data[..take]);
         if take < data.len() {
-            let mut rest = data[take..].to_vec();
-            rest.extend_from_slice(&self.pending[self.pending_at..]);
-            self.pending = rest;
-            self.pending_at = 0;
+            // `peek_client_hello` can consume several inbound chunks after the
+            // bounded peek buffer is full. Preserve every overflow chunk in
+            // arrival order instead of replacing a previously queued suffix.
+            if self.pending_at == self.pending.len() {
+                self.pending.clear();
+                self.pending_at = 0;
+            } else if self.pending_at > 0 {
+                self.pending.drain(..self.pending_at);
+                self.pending_at = 0;
+            }
+            self.pending.extend_from_slice(&data[take..]);
         }
     }
 
@@ -102,6 +161,13 @@ impl ClientStream {
 
     pub fn abort(&self) {
         self.events.push_command(Event::Abort(self.key));
+    }
+
+    pub fn abort_handle(&self) -> AbortHandle {
+        AbortHandle {
+            events: Arc::clone(&self.events),
+            key: self.key,
+        }
     }
 
     fn take(&mut self, buf: &mut ReadBuf<'_>, from: Source) -> bool {
@@ -146,6 +212,17 @@ enum Source {
     Pending,
 }
 
+pub struct AbortHandle {
+    events: Arc<Events>,
+    key: TcpKey,
+}
+
+impl AbortHandle {
+    pub fn abort(&self) {
+        self.events.push_command(Event::Abort(self.key));
+    }
+}
+
 impl AsyncRead for ClientStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -171,17 +248,62 @@ impl AsyncRead for ClientStream {
 impl AsyncWrite for ClientStream {
     fn poll_write(
         self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
         if data.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        this.engine.traffic().record(this.uid, 0, data.len() as i64);
-        this.events
-            .push_command(Event::Write(this.key, data.to_vec(), None));
-        Poll::Ready(Ok(data.len()))
+        let want = data.len().min(MAX_PENDING_WRITE);
+        if this.pending_acquire.is_none() {
+            match Arc::clone(&this.credit).try_acquire_many_owned(want as u32) {
+                Ok(permit) => return this.commit_write(permit, data, want),
+                Err(TryAcquireError::Closed) => return Poll::Ready(Err(write_closed())),
+                Err(TryAcquireError::NoPermits) => {
+                    this.pending_acquire = Some(Box::pin(
+                        Arc::clone(&this.credit).acquire_many_owned(want as u32),
+                    ));
+                    this.pending_len = want;
+                }
+            }
+        }
+        loop {
+            let pending_len = this.pending_len;
+            let polled = {
+                let pending = this
+                    .pending_acquire
+                    .as_mut()
+                    .expect("a pending credit acquire exists");
+                pending.as_mut().poll(cx)
+            };
+            match polled {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => {
+                    this.pending_acquire = None;
+                    return Poll::Ready(Err(write_closed()));
+                }
+                Poll::Ready(Ok(permit)) => {
+                    this.pending_acquire = None;
+                    if pending_len == want {
+                        return this.commit_write(permit, data, want);
+                    }
+                    // The written slice changed across a Pending poll; return
+                    // the old reservation and acquire the right amount.
+                    drop(permit);
+                    match Arc::clone(&this.credit).try_acquire_many_owned(want as u32) {
+                        Ok(permit) => return this.commit_write(permit, data, want),
+                        Err(TryAcquireError::Closed) => return Poll::Ready(Err(write_closed())),
+                        Err(TryAcquireError::NoPermits) => {
+                            this.pending_acquire = Some(Box::pin(
+                                Arc::clone(&this.credit).acquire_many_owned(want as u32),
+                            ));
+                            this.pending_len = want;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -191,5 +313,258 @@ impl AsyncWrite for ClientStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.close_write();
         Poll::Ready(Ok(()))
+    }
+}
+
+impl ClientStream {
+    fn commit_write(
+        &mut self,
+        permit: OwnedSemaphorePermit,
+        data: &[u8],
+        want: usize,
+    ) -> Poll<std::io::Result<usize>> {
+        let owned = data[..want].to_vec();
+        let event = Event::Write(self.key, owned, Some(Arc::clone(&self.credit)));
+        if !self.events.try_push_command(event) {
+            drop(permit);
+            return Poll::Ready(Err(write_closed()));
+        }
+        permit.forget();
+        self.engine.traffic().record(self.uid, 0, want as i64);
+        Poll::Ready(Ok(want))
+    }
+}
+
+fn write_closed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "MITM write queue is closed or full",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::dnsflow::Inbound;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn key() -> TcpKey {
+        TcpKey::new(
+            "10.0.0.1:443".parse().expect("local"),
+            "10.0.0.2:1234".parse().expect("remote"),
+        )
+    }
+
+    fn stream(rx: mpsc::Receiver<Inbound>) -> ClientStream {
+        ClientStream::new(
+            Arc::new(Engine::new()),
+            Arc::new(Events::new(4)),
+            key(),
+            1000,
+            rx,
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn writes_wait_for_credit_and_resume_when_the_backlog_releases_it() {
+        let events = Arc::new(Events::new(8));
+        let (_tx, rx) = mpsc::channel(4);
+        let mut stream = ClientStream::new(
+            Arc::new(Engine::new()),
+            Arc::clone(&events),
+            key(),
+            1000,
+            rx,
+        );
+        let chunk = vec![b'x'; MAX_PENDING_WRITE];
+        let written = stream.write(&chunk).await.expect("first chunk");
+        assert_eq!(written, chunk.len());
+        assert_eq!(stream.credit().available_permits(), 0);
+
+        let blocked = tokio::time::timeout(Duration::from_millis(10), stream.write(b"tail")).await;
+        assert!(
+            blocked.is_err(),
+            "the writer waits while credit is exhausted"
+        );
+
+        let event = events
+            .pop(Duration::ZERO)
+            .expect("the first write is queued");
+        match event {
+            Event::Write(queued_key, data, credit) => {
+                assert_eq!(queued_key, key());
+                assert_eq!(data.len(), chunk.len());
+                credit
+                    .expect("write carries credit")
+                    .add_permits(data.len());
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let written = stream
+            .write(b"tail")
+            .await
+            .expect("credit resumes the write");
+        assert_eq!(written, 4);
+        assert_eq!(stream.credit().available_permits(), MAX_PENDING_WRITE - 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_write_reports_an_error_when_events_are_closed() {
+        let events = Arc::new(Events::new(8));
+        events.close();
+        let (_tx, rx) = mpsc::channel(4);
+        let mut stream = ClientStream::new(
+            Arc::new(Engine::new()),
+            Arc::clone(&events),
+            key(),
+            1000,
+            rx,
+        );
+        let error = stream.write(b"GET /").await.expect_err("closed queued");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            stream.credit().available_permits(),
+            MAX_PENDING_WRITE,
+            "a failed write returns its credit reservation"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_command_queue_aborts_the_write_and_releases_credit() {
+        let events = Arc::new(Events::new(4));
+        let mut pushed = 0usize;
+        while events.try_push_command(Event::CloseWrite(key())) {
+            pushed += 1;
+            assert!(pushed < 100_000, "the command queue must stay bounded");
+        }
+        assert_eq!(events.command_dropped(), 1);
+        let (_tx, rx) = mpsc::channel(4);
+        let mut stream = ClientStream::new(
+            Arc::new(Engine::new()),
+            Arc::clone(&events),
+            key(),
+            1000,
+            rx,
+        );
+        let error = stream
+            .write(b"response bytes")
+            .await
+            .expect_err("a full queue rejects the write");
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(
+            stream.credit().available_permits(),
+            MAX_PENDING_WRITE,
+            "the aborted write must not consume credit"
+        );
+        assert_eq!(events.command_aborts(), 2);
+        assert_eq!(events.command_dropped(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_first_byte_times_out_without_marking_eof() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut stream = stream(rx);
+        let started = tokio::time::Instant::now();
+        let peeked = stream.peek(FIRST_BYTE_TIMEOUT).await;
+        assert!(peeked.is_empty());
+        assert!(
+            started.elapsed() >= FIRST_BYTE_TIMEOUT,
+            "the first byte waits for its full budget"
+        );
+
+        tx.send(Inbound::Data(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n".to_vec()))
+            .await
+            .expect("send after the timeout");
+        let mut buf = [0u8; 32];
+        let read = stream.read(&mut buf).await.expect("read after timeout");
+        assert!(read > 0, "a timed-out peek must not poison the stream");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_partial_client_hello_times_out_and_replays_every_byte() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut stream = stream(rx);
+        let hello = hello_with_alpn("example.test", &[b"h2", b"http/1.1"]);
+        let split = 10;
+        tx.send(Inbound::Data(hello[..split].to_vec()))
+            .await
+            .expect("send the partial hello");
+        let started = tokio::time::Instant::now();
+        let peeked = stream.peek_client_hello(PEEK_TIMEOUT).await;
+        assert_eq!(peeked, hello[..split]);
+        assert!(
+            started.elapsed() >= PEEK_TIMEOUT,
+            "the ClientHello waits for its full budget"
+        );
+
+        tx.send(Inbound::Data(hello[split..].to_vec()))
+            .await
+            .expect("send the rest");
+        drop(tx);
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.expect("replay");
+        assert_eq!(all, hello, "no peeked byte is lost after a timeout");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_split_client_hello_is_complete_after_the_second_chunk() {
+        let (tx, rx) = mpsc::channel(4);
+        let mut stream = stream(rx);
+        let hello = hello_with_alpn("large.example.test", &[b"h2", b"http/1.1"]);
+        let split = 17;
+        tx.send(Inbound::Data(hello[..split].to_vec()))
+            .await
+            .expect("send the first fragment");
+        let rest = hello[split..].to_vec();
+        let task = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            tx.send(Inbound::Data(rest)).await.expect("send the rest");
+        });
+        let peeked = stream.peek_client_hello(PEEK_TIMEOUT).await;
+        task.await.expect("sender task");
+        assert_eq!(peeked, hello);
+        let mut all = Vec::new();
+        stream.read_to_end(&mut all).await.expect("replay");
+        assert_eq!(all, hello);
+    }
+
+    fn hello_with_alpn(host: &str, protocols: &[&[u8]]) -> Vec<u8> {
+        let mut extensions = Vec::new();
+        let mut sni = Vec::new();
+        sni.extend_from_slice(&(host.len() as u16 + 3).to_be_bytes());
+        sni.push(0x00);
+        sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni.extend_from_slice(host.as_bytes());
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni);
+        if !protocols.is_empty() {
+            let mut list = Vec::new();
+            for protocol in protocols {
+                list.push(protocol.len() as u8);
+                list.extend_from_slice(protocol);
+            }
+            let mut body = (list.len() as u16).to_be_bytes().to_vec();
+            body.extend_from_slice(&list);
+            extensions.extend_from_slice(&0x0010u16.to_be_bytes());
+            extensions.extend_from_slice(&(body.len() as u16).to_be_bytes());
+            extensions.extend_from_slice(&body);
+        }
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0x11; 32]);
+        body.push(0);
+        body.extend_from_slice(&2u16.to_be_bytes());
+        body.extend_from_slice(&[0x13, 0x01]);
+        body.push(1);
+        body.push(0);
+        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extensions);
+        let mut handshake = vec![0x01];
+        handshake.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+        handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
     }
 }

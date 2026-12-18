@@ -10,6 +10,7 @@ use smoltcp::wire::{
     TcpControl, TcpPacket, TcpRepr, UdpPacket, UdpRepr,
 };
 
+use crate::buffer_pool::BufferPool;
 use crate::netstack::device::IpDevice;
 use crate::netstack::flow::{Stats, TcpFlow, TcpKey, UdpBinding, UdpDatagram};
 
@@ -60,10 +61,16 @@ pub struct Netstack {
     pub(super) expire_scratch: Vec<TcpKey>,
     pub(super) next_expire: Option<Instant>,
     pub(super) stats: Stats,
+    pub(super) buffers: std::sync::Arc<BufferPool>,
+    pub(super) socket_pool: Vec<smoltcp::socket::tcp::Socket<'static>>,
 }
 
 impl Netstack {
     pub fn new(limits: Limits) -> Self {
+        Self::with_pool(limits, std::sync::Arc::new(BufferPool::new()))
+    }
+
+    pub fn with_pool(limits: Limits, buffers: std::sync::Arc<BufferPool>) -> Self {
         let mut device = IpDevice::new(limits.mtu);
         let mut iface = Interface::new(
             IfaceConfig::new(HardwareAddress::Ip),
@@ -92,6 +99,8 @@ impl Netstack {
             expire_scratch: Vec::new(),
             next_expire: None,
             stats: Stats::default(),
+            buffers,
+            socket_pool: Vec::new(),
         }
     }
 
@@ -197,7 +206,10 @@ impl Netstack {
                 let key = TcpKey::new(local, remote);
 
                 match self.tcp.get_mut(&key) {
-                    Some(flow) => flow.last_active = now,
+                    Some(flow) => {
+                        flow.last_active = now;
+                        flow.dirty = true;
+                    }
                     None => {
                         if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
                             self.open_tcp(key, now);

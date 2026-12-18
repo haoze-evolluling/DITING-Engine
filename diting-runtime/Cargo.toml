@@ -55,4 +55,4 @@ diting-ratelimit-core = { path = "../diting-ratelimit-core" }
 diting-response-core = { path = "../diting-response-core" }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }

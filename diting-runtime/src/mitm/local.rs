@@ -6,12 +6,12 @@ use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::engine::Engine;
 use crate::mitm::http::{full_response, BoxError, Protocol, ResponseBody};
-use crate::mitm::settings::MitmSettings;
+use crate::mitm::settings::{MitmSettings, SettingsSnapshot};
 
 pub fn is_asset_host(host: &str) -> bool {
     diting_cosmetic_core::is_asset_host(host)
@@ -20,6 +20,13 @@ pub fn is_asset_host(host: &str) -> bool {
 pub fn asset_response(
     request: &Request<Incoming>,
     settings: &MitmSettings,
+) -> Response<ResponseBody> {
+    asset_response_with_snapshot(request, &settings.snapshot())
+}
+
+pub fn asset_response_with_snapshot(
+    request: &Request<Incoming>,
+    settings: &SettingsSnapshot,
 ) -> Response<ResponseBody> {
     let path = request.uri().path();
     let host_query =
@@ -35,12 +42,12 @@ pub fn asset_response(
             settings.scriptlet_script(&host_query),
         );
     }
-    let rules = settings.cosmetic();
+    let rules = &settings.cosmetic;
     let response = diting_cosmetic_core::local::respond(
         path,
         &host_query,
-        &rules,
-        settings.cosmetic_payload_bytes(),
+        rules,
+        settings.cosmetic_payload_bytes,
     );
     let headers: Vec<(&str, String)> = response
         .headers
@@ -85,7 +92,27 @@ pub fn bad_gateway(reason: &str) -> Response<ResponseBody> {
     )
 }
 
+pub fn payload_too_large(reason: &str) -> Response<ResponseBody> {
+    full_response(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "text/plain; charset=utf-8",
+        &[("Connection", "close".to_string())],
+        format!("DITING relay: {reason}\n"),
+    )
+}
+
 pub async fn serve_local<C>(client: C, mode: LocalMode) -> Result<(), BoxError>
+where
+    C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_local_with_protocol(client, mode, false).await
+}
+
+pub async fn serve_local_with_protocol<C>(
+    client: C,
+    mode: LocalMode,
+    client_h2: bool,
+) -> Result<(), BoxError>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -94,11 +121,18 @@ where
         let mode = Arc::clone(&mode);
         async move { Ok::<Response<ResponseBody>, Infallible>(mode.answer(&request)) }
     });
-    hyper::server::conn::http1::Builder::new()
-        .keep_alive(true)
-        .serve_connection(TokioIo::new(client), service)
-        .await
-        .map_err(|error| -> BoxError { Box::new(error) })
+    if client_h2 {
+        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .serve_connection(TokioIo::new(client), service)
+            .await
+            .map_err(|error| -> BoxError { Box::new(error) })
+    } else {
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(true)
+            .serve_connection(TokioIo::new(client), service)
+            .await
+            .map_err(|error| -> BoxError { Box::new(error) })
+    }
 }
 
 pub enum LocalMode {
@@ -116,7 +150,10 @@ pub enum LocalMode {
 impl LocalMode {
     fn answer(&self, request: &Request<Incoming>) -> Response<ResponseBody> {
         match self {
-            LocalMode::Assets { engine } => asset_response(request, engine.mitm_state().settings()),
+            LocalMode::Assets { engine } => {
+                let settings = engine.mitm_state().settings().snapshot();
+                asset_response_with_snapshot(request, &settings)
+            }
             LocalMode::Redirect {
                 target,
                 engine,
@@ -136,7 +173,7 @@ impl LocalMode {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default()
                     .to_string();
-                engine.mitm_state().settings().log_http(
+                engine.mitm_state().settings().snapshot().log_http(
                     package,
                     &host,
                     protocol.name(),

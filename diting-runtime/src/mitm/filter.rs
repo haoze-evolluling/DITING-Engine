@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-pub use diting_mitm_core::{BlacklistReport, FailureReport, Filter};
+pub use diting_mitm_core::{
+    BlacklistReport, FailureReport, Filter, FilterDiagnostics, HostListUpdate,
+};
 
 pub fn blacklist_lines(report: &BlacklistReport) -> Vec<String> {
     let mut lines = vec![format!(

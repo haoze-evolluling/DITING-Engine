@@ -14,7 +14,7 @@ use crate::resolver::dial;
 
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
     Direct,
     Proxy,

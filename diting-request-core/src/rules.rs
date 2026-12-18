@@ -67,7 +67,7 @@ pub fn normalize_all(rules: &[(String, String)]) -> Vec<Rule> {
         .collect()
 }
 
-fn pattern_matches(pattern: &str, haystack: &str) -> bool {
+pub(crate) fn pattern_matches(pattern: &str, haystack: &str) -> bool {
     if !pattern.contains('*') {
         return haystack.starts_with(pattern);
     }

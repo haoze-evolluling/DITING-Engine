@@ -4,6 +4,7 @@
 //! [`PacketLink`] for packet I/O and install callbacks for platform services.
 
 pub mod attribution;
+pub mod buffer_pool;
 pub mod cache;
 pub mod dns;
 pub mod engine;

@@ -198,3 +198,43 @@ fn first_credit_wins_and_forget_or_drop_closes_it() {
         assert!(!later.is_closed());
     }
 }
+
+#[test]
+fn pooled_buffers_return_to_the_pool_after_flushing() {
+    let pool = Arc::new(crate::buffer_pool::BufferPool::new());
+    let mut backlog = WriteBacklog::with_pool(Arc::clone(&pool));
+    let mut net = connected_net();
+    let credit = Arc::new(Semaphore::new(0));
+    let mut data = pool.acquire_relay();
+    let ptr = data.as_ptr();
+    data.truncate(1024);
+    assert!(!backlog.enqueue_owned(key(), data, Some(Arc::clone(&credit)), &mut net));
+    assert_eq!(credit.available_permits(), 1024);
+    assert_eq!(pool.pooled_len(), 1);
+    let again = pool.acquire_relay();
+    assert_eq!(again.as_ptr(), ptr);
+    assert_eq!(again.len(), crate::buffer_pool::RELAY_BUFFER);
+}
+
+#[test]
+fn forgotten_and_dropped_backlogs_release_pooled_buffers_and_credit() {
+    let pool = Arc::new(crate::buffer_pool::BufferPool::new());
+    let mut net = connected_net();
+    let key = key();
+    for forget in [true, false] {
+        let mut backlog = WriteBacklog::with_pool(Arc::clone(&pool));
+        let credit = Arc::new(Semaphore::new(0));
+        let mut data = pool.acquire_chunk();
+        data.truncate(512);
+        // Force the write to stay pending so the buffer lives in the backlog.
+        net.tcp_abort_now(&key);
+        backlog.enqueue_owned(key, data, Some(Arc::clone(&credit)), &mut net);
+        assert_eq!(pool.pooled_len(), 0);
+        if forget {
+            backlog.forget(&key);
+        }
+        drop(backlog);
+        assert!(credit.is_closed());
+        assert_eq!(pool.pooled_len(), 1);
+    }
+}

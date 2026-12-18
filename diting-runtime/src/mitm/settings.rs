@@ -1,11 +1,12 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use diting_cosmetic_core::{DomainRules, RuleSet, Rules};
 use diting_request_core::match_rule;
+use diting_request_core::rule_index::RuleIndex;
 use diting_request_core::rules::{normalize_all, Rule};
 
+use crate::mitm::limits::{MemoryPressure, MitmLimits, TransformLimiter};
 use crate::mitm::privacy::RemoveParamStore;
 use crate::mitm::scriptlets::{scriptlet_tag, ScriptletStore};
 
@@ -13,14 +14,86 @@ pub trait HttpLogSink: Send + Sync + 'static {
     fn event(&self, package: &str, authority: &str, protocol: &str, outcome: &str, rule: &str);
 }
 
-pub struct MitmSettings {
-    cosmetic: RwLock<Arc<RuleSet>>,
-    cosmetic_payload_bytes: AtomicU64,
-    requests: RwLock<Arc<Vec<Rule>>>,
-    scriptlets: RwLock<Arc<ScriptletStore>>,
-    remove_params: RwLock<Arc<RemoveParamStore>>,
-    http_log: RwLock<Option<Arc<dyn HttpLogSink>>>,
+/// One immutable configuration version. Every request/session captures this
+/// snapshot once so rule updates never mix old and new settings mid-flight.
+#[derive(Clone)]
+pub struct SettingsSnapshot {
+    pub cosmetic: Arc<RuleSet>,
+    pub requests: Arc<Vec<Rule>>,
+    request_index: Arc<RuleIndex>,
+    pub scriptlets: Arc<ScriptletStore>,
+    pub remove_params: Arc<RemoveParamStore>,
+    pub enabled_alpn: Arc<Vec<Vec<u8>>>,
+    pub limits: MitmLimits,
+    pub transforms: Arc<TransformLimiter>,
+    pub cosmetic_payload_bytes: u64,
+    http_log: Option<Arc<dyn HttpLogSink>>,
 }
+
+impl SettingsSnapshot {
+    pub fn cosmetic_rules_empty(&self) -> bool {
+        self.cosmetic.is_empty()
+    }
+
+    pub fn scriptlet_rules_empty(&self) -> bool {
+        self.scriptlets.is_empty()
+    }
+
+    pub fn scriptlet_script(&self, host: &str) -> String {
+        self.scriptlets.script_for(host)
+    }
+
+    pub fn scriptlet_tag(&self, host: &str) -> Option<String> {
+        if self.scriptlet_rules_empty() || !self.scriptlets.has_rules_for(host) {
+            return None;
+        }
+        Some(scriptlet_tag(host, diting_cosmetic_core::local::ASSET_HOST))
+    }
+
+    pub fn request_decision(
+        &self,
+        scheme: &str,
+        host: &str,
+        path: &str,
+    ) -> Option<match_rule::Decision> {
+        if self.requests.is_empty() {
+            return None;
+        }
+        Some(self.request_index.decide(scheme, host, path))
+    }
+
+    pub fn http_log(&self) -> Option<Arc<dyn HttpLogSink>> {
+        self.http_log.clone()
+    }
+
+    pub fn log_http(
+        &self,
+        package: &str,
+        authority: &str,
+        protocol: &str,
+        outcome: &str,
+        rule: &str,
+    ) {
+        let Some(sink) = &self.http_log else {
+            return;
+        };
+        let package = if package.is_empty() {
+            "unknown"
+        } else {
+            package
+        };
+        sink.event(package, authority, protocol, outcome, rule);
+    }
+}
+
+pub struct MitmSettings {
+    snapshot: RwLock<Arc<SettingsSnapshot>>,
+    transforms: Arc<TransformLimiter>,
+}
+
+pub const DEFAULT_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+pub const ALPN_H2: &[u8] = b"h2";
+pub const ALPN_HTTP1: &[u8] = b"http/1.1";
 
 impl Default for MitmSettings {
     fn default() -> Self {
@@ -30,24 +103,129 @@ impl Default for MitmSettings {
 
 impl MitmSettings {
     pub fn new() -> Self {
-        Self {
-            cosmetic: RwLock::new(Arc::new(RuleSet::Empty)),
-            cosmetic_payload_bytes: AtomicU64::new(0),
-            requests: RwLock::new(Arc::new(Vec::new())),
-            scriptlets: RwLock::new(Arc::new(ScriptletStore::default())),
-            remove_params: RwLock::new(Arc::new(RemoveParamStore::default())),
-            http_log: RwLock::new(None),
+        let transforms = TransformLimiter::new();
+        let snapshot = SettingsSnapshot {
+            cosmetic: Arc::new(RuleSet::Empty),
+            requests: Arc::new(Vec::new()),
+            request_index: Arc::new(RuleIndex::default()),
+            scriptlets: Arc::new(ScriptletStore::default()),
+            remove_params: Arc::new(RemoveParamStore::default()),
+            enabled_alpn: Arc::new(default_alpn()),
+            limits: MitmLimits::default(),
+            transforms: Arc::clone(&transforms),
+            cosmetic_payload_bytes: 0,
+            http_log: None,
+        };
+        MitmSettings {
+            snapshot: RwLock::new(Arc::new(snapshot)),
+            transforms,
         }
+    }
+
+    pub fn snapshot(&self) -> Arc<SettingsSnapshot> {
+        self.snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    fn update(&self, change: impl FnOnce(&mut SettingsSnapshot)) {
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut next = guard.as_ref().clone();
+        change(&mut next);
+        *guard = Arc::new(next);
+    }
+
+    pub fn limits(&self) -> MitmLimits {
+        self.snapshot().limits.clone()
+    }
+
+    pub fn set_limits(&self, limits: MitmLimits) -> Result<(), String> {
+        limits.validate()?;
+        self.update(|snapshot| snapshot.limits = limits);
+        Ok(())
+    }
+
+    /// Applies a partial camelCase JSON limits update (for example
+    /// `{"maxSessions":256,"pressure":"high"}`). Invalid input is rejected
+    /// without changing the active snapshot.
+    pub fn set_limits_json(&self, payload: &str) -> Result<(), String> {
+        let mut next = self.limits();
+        next.apply_json(payload)?;
+        self.update(|snapshot| snapshot.limits = next);
+        Ok(())
+    }
+
+    pub fn set_memory_pressure(&self, pressure: MemoryPressure) {
+        self.update(|snapshot| snapshot.limits.pressure = pressure);
+    }
+
+    pub fn set_pressure(&self, pressure: MemoryPressure) {
+        self.set_memory_pressure(pressure);
+    }
+
+    pub fn memory_pressure(&self) -> MemoryPressure {
+        self.snapshot().limits.pressure
+    }
+
+    pub fn transforms(&self) -> Arc<TransformLimiter> {
+        Arc::clone(&self.transforms)
+    }
+
+    /// Replaces the ALPN protocols MITM is willing to serve. Supported values
+    /// are `h2` and `http/1.1`; an empty payload restores the default.
+    pub fn set_alpn_protocols(&self, payload: &str) -> Result<(), String> {
+        let trimmed = payload.trim();
+        if trimmed.is_empty() {
+            self.set_enabled_alpn(&default_alpn())
+        } else {
+            let protocols: Vec<Vec<u8>> = trimmed
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .filter(|token| !token.is_empty())
+                .map(|token| token.as_bytes().to_vec())
+                .collect();
+            self.set_enabled_alpn(&protocols)
+        }
+    }
+
+    pub fn set_enabled_alpn(&self, protocols: &[Vec<u8>]) -> Result<(), String> {
+        let mut clean = Vec::new();
+        for protocol in protocols {
+            if protocol.as_slice() != ALPN_H2 && protocol.as_slice() != ALPN_HTTP1 {
+                return Err(format!(
+                    "unsupported ALPN protocol {:?}",
+                    String::from_utf8_lossy(protocol)
+                ));
+            }
+            if !clean.contains(protocol) {
+                clean.push(protocol.clone());
+            }
+        }
+        if clean.is_empty() {
+            return Err("at least one ALPN protocol must be enabled".to_string());
+        }
+        self.update(|snapshot| snapshot.enabled_alpn = Arc::new(clean));
+        Ok(())
+    }
+
+    pub fn enabled_alpn(&self) -> Arc<Vec<Vec<u8>>> {
+        Arc::clone(&self.snapshot().enabled_alpn)
+    }
+
+    pub fn alpn_protocols(&self) -> Vec<Vec<u8>> {
+        (*self.enabled_alpn()).clone()
     }
 
     pub fn set_cosmetic_rules(&self, payload: &str) {
         let bytes = payload.len() as u64;
         let compiled = compile_cosmetic(payload);
-        *self
-            .cosmetic
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(compiled);
-        self.cosmetic_payload_bytes.store(bytes, Ordering::Release);
+        self.update(|snapshot| {
+            snapshot.cosmetic = Arc::new(compiled);
+            snapshot.cosmetic_payload_bytes = bytes;
+        });
     }
 
     pub fn cosmetic_rules_empty(&self) -> bool {
@@ -55,22 +233,16 @@ impl MitmSettings {
     }
 
     pub fn cosmetic(&self) -> Arc<RuleSet> {
-        self.cosmetic
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        Arc::clone(&self.snapshot().cosmetic)
     }
 
     pub fn cosmetic_payload_bytes(&self) -> u64 {
-        self.cosmetic_payload_bytes.load(Ordering::Acquire)
+        self.snapshot().cosmetic_payload_bytes
     }
 
     pub fn set_scriptlet_rules(&self, payload: &str) -> Result<(), String> {
         let store = ScriptletStore::from_json(payload)?;
-        *self
-            .scriptlets
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(store);
+        self.update(|snapshot| snapshot.scriptlets = Arc::new(store));
         Ok(())
     }
 
@@ -79,45 +251,33 @@ impl MitmSettings {
     }
 
     pub fn scriptlets(&self) -> Arc<ScriptletStore> {
-        self.scriptlets
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        Arc::clone(&self.snapshot().scriptlets)
     }
 
     pub fn scriptlet_script(&self, host: &str) -> String {
-        self.scriptlets().script_for(host)
+        self.snapshot().scriptlet_script(host)
     }
 
     pub fn scriptlet_tag(&self, host: &str) -> Option<String> {
-        if self.scriptlet_rules_empty() || !self.scriptlets().has_rules_for(host) {
-            return None;
-        }
-        Some(scriptlet_tag(host, diting_cosmetic_core::local::ASSET_HOST))
+        self.snapshot().scriptlet_tag(host)
     }
 
     pub fn set_remove_param_rules(&self, payload: &str) -> Result<(), String> {
         let store = RemoveParamStore::from_json(payload)?;
-        *self
-            .remove_params
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(store);
+        self.update(|snapshot| snapshot.remove_params = Arc::new(store));
         Ok(())
     }
 
     pub fn remove_params(&self) -> Arc<RemoveParamStore> {
-        self.remove_params
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        Arc::clone(&self.snapshot().remove_params)
     }
 
     pub fn set_request_rules(&self, payload: &str) -> Result<(), String> {
         if payload.trim().is_empty() {
-            *self
-                .requests
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) = Arc::new(Vec::new());
+            self.update(|snapshot| {
+                snapshot.requests = Arc::new(Vec::new());
+                snapshot.request_index = Arc::new(RuleIndex::default());
+            });
             return Ok(());
         }
         #[derive(serde::Deserialize)]
@@ -133,18 +293,17 @@ impl MitmSettings {
             .into_iter()
             .map(|rule| (rule.kind, rule.pattern))
             .collect();
-        *self
-            .requests
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = Arc::new(normalize_all(&pairs));
+        let compiled = normalize_all(&pairs);
+        let index = RuleIndex::new(&compiled);
+        self.update(|snapshot| {
+            snapshot.requests = Arc::new(compiled);
+            snapshot.request_index = Arc::new(index);
+        });
         Ok(())
     }
 
     pub fn requests(&self) -> Arc<Vec<Rule>> {
-        self.requests
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        Arc::clone(&self.snapshot().requests)
     }
 
     pub fn request_decision(
@@ -153,25 +312,15 @@ impl MitmSettings {
         host: &str,
         path: &str,
     ) -> Option<match_rule::Decision> {
-        let rules = self.requests();
-        if rules.is_empty() {
-            return None;
-        }
-        Some(match_rule::decide(&rules, scheme, host, path))
+        self.snapshot().request_decision(scheme, host, path)
     }
 
     pub fn set_http_log(&self, sink: Option<Arc<dyn HttpLogSink>>) {
-        *self
-            .http_log
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = sink;
+        self.update(|snapshot| snapshot.http_log = sink);
     }
 
     pub fn http_log(&self) -> Option<Arc<dyn HttpLogSink>> {
-        self.http_log
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.snapshot().http_log()
     }
 
     pub fn log_http(
@@ -182,16 +331,16 @@ impl MitmSettings {
         outcome: &str,
         rule: &str,
     ) {
-        let Some(sink) = self.http_log() else {
-            return;
-        };
-        let package = if package.is_empty() {
-            "unknown"
-        } else {
-            package
-        };
-        sink.event(package, authority, protocol, outcome, rule);
+        self.snapshot()
+            .log_http(package, authority, protocol, outcome, rule);
     }
+}
+
+fn default_alpn() -> Vec<Vec<u8>> {
+    DEFAULT_ALPN
+        .iter()
+        .map(|protocol| protocol.to_vec())
+        .collect()
 }
 
 fn compile_cosmetic(payload: &str) -> RuleSet {
@@ -310,6 +459,22 @@ mod tests {
     }
 
     #[test]
+    fn alpn_defaults_to_h2_and_http11_and_is_configurable() {
+        let settings = MitmSettings::new();
+        assert_eq!(settings.alpn_protocols(), default_alpn());
+        settings
+            .set_alpn_protocols(" http/1.1 , h2, http/1.1 ")
+            .expect("valid protocols");
+        assert_eq!(
+            settings.alpn_protocols(),
+            vec![b"http/1.1".to_vec(), b"h2".to_vec()]
+        );
+        assert!(settings.set_alpn_protocols("h3").is_err());
+        settings.set_alpn_protocols("").expect("reset to default");
+        assert_eq!(settings.alpn_protocols(), default_alpn());
+    }
+
+    #[test]
     fn a_malformed_request_payload_is_reported() {
         let settings = MitmSettings::new();
         let error = settings.set_request_rules("{").expect_err("invalid");
@@ -317,5 +482,95 @@ mod tests {
             error.starts_with("SetRequestRules: invalid JSON: "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn limits_json_follows_the_settings_snapshot_and_rejects_bad_input() {
+        let settings = MitmSettings::new();
+        assert_eq!(settings.limits(), MitmLimits::default());
+        settings
+            .set_limits_json(r#"{"maxSessions":7,"pressure":"elevated"}"#)
+            .expect("valid limits");
+        let limits = settings.limits();
+        assert_eq!(limits.max_sessions, 7);
+        assert_eq!(limits.pressure, MemoryPressure::Elevated);
+        assert_eq!(limits.tls_handshake_timeout_ms, 15_000);
+        let error = settings
+            .set_limits_json(r#"{"firstByteTimeoutMs":0}"#)
+            .expect_err("zero timeout is invalid");
+        assert!(error.contains("firstByteTimeoutMs"), "{error}");
+        assert_eq!(settings.limits(), limits, "failed update is atomic");
+        settings.set_memory_pressure(MemoryPressure::High);
+        assert_eq!(settings.memory_pressure(), MemoryPressure::High);
+    }
+
+    #[test]
+    fn a_captured_snapshot_does_not_change_when_settings_are_replaced() {
+        let settings = MitmSettings::new();
+        settings.set_cosmetic_rules(r##"{"globalHide":["#old"],"domains":{}}"##);
+        settings
+            .set_request_rules(r#"[{"pattern":"https://old.test/","kind":"block"}]"#)
+            .expect("valid rules");
+        let old = settings.snapshot();
+
+        settings.set_cosmetic_rules(r##"{"globalHide":["#new"],"domains":{}}"##);
+        settings
+            .set_request_rules(r#"[{"pattern":"https://new.test/","kind":"block"}]"#)
+            .expect("valid rules");
+        let new = settings.snapshot();
+
+        let old_css = old.cosmetic.render("example.test");
+        assert!(old_css.contains("#old"), "{old_css}");
+        assert!(!old_css.contains("#new"), "{old_css}");
+        let old_decision = old
+            .request_decision("https", "old.test", "/")
+            .expect("decision");
+        assert!(old_decision.blocked);
+        let new_decision = new.request_decision("https", "old.test", "/");
+        assert!(new_decision.is_none_or(|decision| !decision.blocked));
+        let new_decision = new
+            .request_decision("https", "new.test", "/")
+            .expect("decision");
+        assert!(new_decision.blocked);
+        assert_ne!(old.cosmetic_payload_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_updates_and_reads_never_observe_a_torn_snapshot() {
+        use std::sync::Arc;
+        let settings = Arc::new(MitmSettings::new());
+        let writer = Arc::clone(&settings);
+        let handle = std::thread::spawn(move || {
+            for round in 0..500 {
+                let marker = if round % 2 == 0 { "#aa" } else { "#bb" };
+                let payload = format!(r##"{{"globalHide":["{marker}"],"domains":{{}}}}"##);
+                writer.set_cosmetic_rules(&payload);
+                writer
+                    .set_limits_json(&format!(r#"{{"maxSessions":{}}}"#, 10 + round % 3))
+                    .expect("valid limits");
+            }
+        });
+        let reader = Arc::clone(&settings);
+        let reading = std::thread::spawn(move || {
+            for _ in 0..500 {
+                let snapshot = reader.snapshot();
+                let css = snapshot.cosmetic.render("example.test");
+                let bytes = snapshot.cosmetic_payload_bytes;
+                if bytes == 0 {
+                    assert!(css.contains("no cosmetic rules"), "{css}");
+                    continue;
+                }
+                let marker_payload = if css.contains("#aa") {
+                    r##"{"globalHide":["#aa"],"domains":{}}"##.len() as u64
+                } else {
+                    r##"{"globalHide":["#bb"],"domains":{}}"##.len() as u64
+                };
+                assert!(css.contains("#aa") || css.contains("#bb"), "{css}");
+                assert_eq!(bytes, marker_payload, "cosmetic and byte count stay paired");
+                assert!(snapshot.limits.max_sessions >= 10);
+            }
+        });
+        handle.join().expect("writer");
+        reading.join().expect("reader");
     }
 }

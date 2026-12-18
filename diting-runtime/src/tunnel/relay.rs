@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch, Semaphore};
 
+use crate::buffer_pool::BufferPool;
 use crate::engine::{now_ms, Engine};
 use crate::netstack::{self, TcpKey};
 use crate::outbound::{Outbound, Route};
@@ -12,7 +14,7 @@ use crate::tunnel::queue::{Event, Events};
 use crate::tunnel::stats::TunnelCounters;
 use diting_telemetry_core::LogItem;
 
-pub const TCP_BUFFER: usize = 32 * 1024;
+pub const TCP_BUFFER: usize = crate::buffer_pool::RELAY_BUFFER;
 pub const UDP_BUFFER: usize = 16 * 1024;
 pub const UDP_IDLE: Duration = Duration::from_secs(30);
 
@@ -24,6 +26,7 @@ const HOST_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
 const UPSTREAM_WRITE_STALL: Duration = Duration::from_secs(20);
 const UPSTREAM_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
 async fn write_before_stall<W>(
     writer: &mut W,
     mut data: &[u8],
@@ -46,6 +49,28 @@ where
         }
     }
     Ok(())
+}
+
+enum WriteStep {
+    Wrote(std::io::Result<usize>),
+    Shutdown(std::io::Result<()>),
+}
+
+fn release_pending(
+    pool: &BufferPool,
+    up_pending: &mut Option<(Vec<u8>, usize)>,
+    down_pending: &mut Option<Vec<u8>>,
+    read_buf: &mut Option<Vec<u8>>,
+) {
+    if let Some((buffer, _)) = up_pending.take() {
+        pool.release(buffer);
+    }
+    if let Some(buffer) = down_pending.take() {
+        pool.release(buffer);
+    }
+    if let Some(buffer) = read_buf.take() {
+        pool.release(buffer);
+    }
 }
 
 fn is_sniffable_port(port: u16) -> bool {
@@ -117,28 +142,47 @@ pub async fn relay_tcp(
     upload: Option<Arc<Semaphore>>,
     cancel: watch::Receiver<bool>,
 ) {
-    let (peeked, saw_eof) =
-        if is_sniffable_port(key.local.port) && engine.policy().filtering_active() {
-            let (bytes, eof) = peek_client(&mut inbound, HOST_PEEK_TIMEOUT).await;
-            if let Some(host) = sniff_host(&bytes) {
-                let app = engine.app_name(uid);
-                if let Some(verdict) = engine.policy().evaluate(&host, &app, 0) {
-                    if verdict.blocked {
-                        log_conn_block(&engine, &key, uid, &host, &verdict.reason);
-                        events.push_command(Event::Abort(key));
-                        return;
-                    }
-                }
-            }
-            (bytes, eof)
-        } else {
-            (Vec::new(), false)
-        };
-
+    let sniffable = is_sniffable_port(key.local.port) && engine.policy().filtering_active();
     let target = netstack::socket_addr(key.local);
     let outbound = engine.outbound();
     let route = outbound.route_for(uid);
-    let stream = match outbound.dial_tcp(route, target).await {
+    let mut peeked = Vec::new();
+    let mut saw_eof = false;
+    let mut dialed: Option<Result<TcpStream, String>> = None;
+    if sniffable {
+        let mut dial = Box::pin(outbound.dial_tcp(route, target));
+        let mut peek = Box::pin(peek_client(&mut inbound, HOST_PEEK_TIMEOUT));
+        loop {
+            tokio::select! {
+                (bytes, eof) = peek.as_mut() => {
+                    peeked = bytes;
+                    saw_eof = eof;
+                    break;
+                }
+                result = dial.as_mut(), if dialed.is_none() => {
+                    dialed = Some(result);
+                }
+            }
+        }
+        if let Some(host) = sniff_host(&peeked) {
+            let app = engine.app_name(uid);
+            if let Some(verdict) = engine.policy().evaluate(&host, &app, 0) {
+                if verdict.blocked {
+                    log_conn_block(&engine, &key, uid, &host, &verdict.reason);
+                    events.push_command(Event::Abort(key));
+                    return;
+                }
+            }
+        }
+        if dialed.is_none() {
+            dialed = Some(dial.await);
+        }
+    }
+    let stream = match dialed {
+        Some(result) => result,
+        None => outbound.dial_tcp(route, target).await,
+    };
+    let stream = match stream {
         Ok(stream) => stream,
         Err(error) => {
             counters
@@ -152,90 +196,193 @@ pub async fn relay_tcp(
         }
     };
 
+    let pool = engine.buffer_pool();
     let (mut upstream_read, mut upstream_write) = stream.into_split();
 
-    let mut upstream_cancel = cancel.clone();
-    let client_to_upstream = tokio::spawn(async move {
-        if !peeked.is_empty() {
-            if write_before_stall(&mut upstream_write, &peeked, UPSTREAM_WRITE_STALL)
-                .await
-                .is_err()
-            {
-                return false;
-            }
-            if let Some(upload) = &upload {
-                upload.add_permits(peeked.len());
-            }
-        }
-        if !saw_eof {
-            loop {
-                let data = tokio::select! {
-                    _ = upstream_cancel.changed() => return true,
-                    item = inbound.recv() => match item {
-                        Some(Inbound::Data(data)) => data,
-                        _ => break,
-                    },
-                };
-                if write_before_stall(&mut upstream_write, &data, UPSTREAM_WRITE_STALL)
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-                if let Some(upload) = &upload {
-                    upload.add_permits(data.len());
-                }
-            }
-        }
-        let _ = tokio::time::timeout(UPSTREAM_SHUTDOWN_TIMEOUT, upstream_write.shutdown()).await;
-        true
-    });
+    let mut up_pending: Option<(Vec<u8>, usize)> = if peeked.is_empty() {
+        None
+    } else {
+        Some((peeked, 0))
+    };
+    let mut upload_done = saw_eof;
+    let mut upload_waiting = !upload_done && up_pending.is_none();
+    let mut up_shutdown_done = false;
+    let mut down_pending: Option<Vec<u8>> = None;
+    let mut down_eof = false;
+    let mut close_sent = false;
+    let mut read_buf: Option<Vec<u8>> = Some(pool.acquire_relay());
+    let mut cancelled = false;
+    let mut failed = false;
 
-    let downstream_engine = Arc::clone(&engine);
-    let downstream_events = Arc::clone(&events);
-    let mut downstream_cancel = cancel;
-    let upstream_to_client = tokio::spawn(async move {
-        let mut buffer = vec![0u8; TCP_BUFFER];
-        let mut cancelled = false;
-        loop {
-            let read = tokio::select! {
-                _ = downstream_cancel.changed() => {
-                    cancelled = true;
+    let stall_timer = tokio::time::sleep(Duration::from_secs(0));
+    tokio::pin!(stall_timer);
+    let mut stall_armed = false;
+    if up_pending.is_some() {
+        stall_timer
+            .as_mut()
+            .reset(tokio::time::Instant::now() + UPSTREAM_WRITE_STALL);
+        stall_armed = true;
+    }
+    let shutdown_timer = tokio::time::sleep(Duration::from_secs(0));
+    tokio::pin!(shutdown_timer);
+    let mut shutdown_armed = false;
+
+    let mut cancel = cancel;
+    loop {
+        if down_eof && down_pending.is_none() && !close_sent {
+            events.push_command(Event::CloseWrite(key));
+            close_sent = true;
+        }
+        let upload_finished = upload_done && up_pending.is_none() && up_shutdown_done;
+        let down_finished = down_eof && down_pending.is_none() && close_sent;
+        if upload_finished && down_finished {
+            break;
+        }
+
+        let can_write = up_pending.is_some() || (upload_done && !up_shutdown_done);
+        if upload_done && up_pending.is_none() && !up_shutdown_done && !shutdown_armed {
+            shutdown_timer
+                .as_mut()
+                .reset(tokio::time::Instant::now() + UPSTREAM_SHUTDOWN_TIMEOUT);
+            shutdown_armed = true;
+        }
+
+        let write_step = async {
+            if let Some((data, offset)) = up_pending.as_mut() {
+                WriteStep::Wrote(upstream_write.write(&data[*offset..]).await)
+            } else {
+                WriteStep::Shutdown(upstream_write.shutdown().await)
+            }
+        };
+        tokio::select! {
+            _ = cancel.changed() => {
+                cancelled = true;
+                break;
+            }
+            step = write_step, if can_write => match step {
+                WriteStep::Wrote(Ok(0)) => {
+                    failed = true;
                     break;
                 }
-                read = upstream_read.read(&mut buffer) => read,
-            };
-            match read {
-                Ok(0) => break,
-                Ok(read) => {
-                    downstream_engine.traffic().record(uid, 0, read as i64);
-                    let permit = tokio::select! {
-                        _ = downstream_cancel.changed() => {
-                            cancelled = true;
+                WriteStep::Wrote(Ok(written)) => {
+                    let finished = if let Some((data, offset)) = up_pending.as_mut() {
+                        *offset += written;
+                        *offset >= data.len()
+                    } else {
+                        false
+                    };
+                    if finished {
+                        if let Some((data, _)) = up_pending.take() {
+                            let len = data.len();
+                            if let Some(upload) = &upload {
+                                upload.add_permits(len);
+                            }
+                            pool.release(data);
+                        }
+                        stall_armed = false;
+                        upload_waiting = !upload_done;
+                    } else {
+                        stall_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + UPSTREAM_WRITE_STALL);
+                        stall_armed = true;
+                    }
+                }
+                WriteStep::Shutdown(Ok(())) | WriteStep::Shutdown(Err(_)) => {
+                    up_shutdown_done = true;
+                    shutdown_armed = false;
+                }
+                WriteStep::Wrote(Err(_)) => {
+                    failed = true;
+                    break;
+                }
+            },
+            _ = stall_timer.as_mut(), if stall_armed => {
+                failed = true;
+                break;
+            }
+            _ = shutdown_timer.as_mut(), if shutdown_armed => {
+                up_shutdown_done = true;
+                shutdown_armed = false;
+            }
+            item = inbound.recv(), if upload_waiting => match item {
+                Some(Inbound::Data(data)) => {
+                    if data.is_empty() {
+                        pool.release(data);
+                    } else {
+                        upload_waiting = false;
+                        up_pending = Some((data, 0));
+                        stall_timer
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + UPSTREAM_WRITE_STALL);
+                        stall_armed = true;
+                    }
+                }
+                _ => {
+                    upload_done = true;
+                    upload_waiting = false;
+                }
+            },
+            permit = credit.acquire_many(down_pending.as_ref().map_or(0, Vec::len) as u32),
+                if down_pending.is_some() =>
+            {
+                match permit {
+                    Ok(permit) => {
+                        permit.forget();
+                        let data = down_pending.take().expect("pending downstream buffer");
+                        if !events.try_push_command(Event::Write(
+                            key,
+                            data,
+                            Some(Arc::clone(&credit)),
+                        )) {
+                            credit.close();
+                            failed = true;
                             break;
                         }
-                        permit = credit.acquire_many(read as u32) => match permit {
-                            Ok(permit) => permit,
-                            Err(_) => break,
-                        },
-                    };
-                    permit.forget();
-                    downstream_events.push_command(Event::Write(
-                        key,
-                        buffer[..read].to_vec(),
-                        Some(Arc::clone(&credit)),
-                    ));
+                        if !down_eof {
+                            read_buf = Some(pool.acquire_relay());
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(data) = down_pending.take() {
+                            pool.release(data);
+                        }
+                        down_eof = true;
+                    }
                 }
-                Err(_) => break,
+            }
+            read = async {
+                match read_buf.as_mut() {
+                    Some(buffer) => upstream_read.read(buffer.as_mut_slice()).await,
+                    None => std::future::pending().await,
+                }
+            }, if !down_eof && down_pending.is_none() =>
+            {
+                match read {
+                    Ok(0) => {
+                        down_eof = true;
+                        if let Some(buffer) = read_buf.take() {
+                            pool.release(buffer);
+                        }
+                    }
+                    Ok(read) => {
+                        engine.traffic().record(uid, 0, read as i64);
+                        let mut buffer = read_buf.take().expect("read buffer");
+                        buffer.truncate(read);
+                        down_pending = Some(buffer);
+                    }
+                    Err(_) => {
+                        down_eof = true;
+                        if let Some(buffer) = read_buf.take() {
+                            pool.release(buffer);
+                        }
+                    }
+                }
             }
         }
-        if !cancelled {
-            downstream_events.push_command(Event::CloseWrite(key));
-        }
-    });
-
-    let (forwarded, _) = tokio::join!(client_to_upstream, upstream_to_client);
-    if !forwarded.unwrap_or(false) {
+    }
+    release_pending(&pool, &mut up_pending, &mut down_pending, &mut read_buf);
+    if failed && !cancelled {
         events.push_command(Event::Abort(key));
     }
 }
@@ -398,5 +545,157 @@ mod tests {
     fn unknown_and_empty_have_no_host() {
         assert!(sniff_host(b"").is_none());
         assert!(sniff_host(b"\x00\x01\x02not-a-handshake").is_none());
+    }
+    #[tokio::test]
+    async fn relay_forwards_both_directions_and_preserves_half_close() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::{mpsc, watch, Semaphore};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local address");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = vec![0u8; 64];
+            let mut received = Vec::new();
+            while received.len() < 5 {
+                let read = stream.read(&mut buffer).await.expect("read");
+                assert!(read > 0, "client half-close must deliver the request");
+                received.extend_from_slice(&buffer[..read]);
+            }
+            assert_eq!(received, b"hello");
+            stream.write_all(b"world").await.expect("write response");
+            stream.shutdown().await.expect("shutdown server write");
+        });
+
+        let engine = Arc::new(crate::engine::Engine::new());
+        let events = Arc::new(crate::tunnel::queue::Events::new(64));
+        let counters = Arc::new(crate::tunnel::stats::TunnelCounters::default());
+        let key = crate::netstack::TcpKey::new(
+            format!("{addr}").parse().expect("local endpoint"),
+            "10.0.0.2:40000".parse().expect("remote endpoint"),
+        );
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(crate::tunnel::dnsflow::Inbound::Data(b"hello".to_vec()))
+            .await
+            .expect("send request");
+        tx.send(crate::tunnel::dnsflow::Inbound::Eof)
+            .await
+            .expect("send eof");
+        let credit = Arc::new(Semaphore::new(1 << 20));
+        let upload = Arc::new(Semaphore::new(0));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let relay = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let events = Arc::clone(&events);
+            let credit = Arc::clone(&credit);
+            let upload = Arc::clone(&upload);
+            async move {
+                super::relay_tcp(
+                    engine,
+                    events,
+                    counters,
+                    key,
+                    1000,
+                    rx,
+                    credit,
+                    Some(upload),
+                    cancel_rx,
+                )
+                .await;
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), relay)
+            .await
+            .expect("relay finishes")
+            .expect("relay task");
+        server.await.expect("server task");
+        assert_eq!(upload.available_permits(), 5, "upload credit is released");
+        let mut writes = Vec::new();
+        let mut closed_write = false;
+        while let Some(event) = events.pop(Duration::ZERO) {
+            match event {
+                crate::tunnel::queue::Event::Write(_, data, _) => writes.extend_from_slice(&data),
+                crate::tunnel::queue::Event::CloseWrite(event_key) => {
+                    assert_eq!(event_key, key);
+                    closed_write = true;
+                }
+                crate::tunnel::queue::Event::Abort(_) => panic!("unexpected abort"),
+                _ => {}
+            }
+        }
+        assert_eq!(writes, b"world");
+        assert!(closed_write, "upstream EOF closes the client write side");
+        drop(cancel_tx);
+    }
+
+    #[tokio::test]
+    async fn cancelling_the_flow_stops_the_relay_without_events() {
+        use std::sync::Arc;
+        use tokio::io::AsyncReadExt;
+        use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind listener");
+        let addr = listener.local_addr().expect("local address");
+        let (seen_tx, seen_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buffer = vec![0u8; 16];
+            let read = stream.read(&mut buffer).await.expect("read");
+            assert_eq!(&buffer[..read], b"ping");
+            let _ = seen_tx.send(());
+            let _ = stream.read(&mut buffer).await;
+        });
+
+        let engine = Arc::new(crate::engine::Engine::new());
+        let events = Arc::new(crate::tunnel::queue::Events::new(64));
+        let counters = Arc::new(crate::tunnel::stats::TunnelCounters::default());
+        let key = crate::netstack::TcpKey::new(
+            format!("{addr}").parse().expect("local endpoint"),
+            "10.0.0.2:40001".parse().expect("remote endpoint"),
+        );
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(crate::tunnel::dnsflow::Inbound::Data(b"ping".to_vec()))
+            .await
+            .expect("send request");
+        let credit = Arc::new(Semaphore::new(1 << 20));
+        let upload = Arc::new(Semaphore::new(0));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let relay = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let events = Arc::clone(&events);
+            let credit = Arc::clone(&credit);
+            let upload = Arc::clone(&upload);
+            async move {
+                super::relay_tcp(
+                    engine,
+                    events,
+                    counters,
+                    key,
+                    1000,
+                    rx,
+                    credit,
+                    Some(upload),
+                    cancel_rx,
+                )
+                .await;
+            }
+        });
+        seen_rx.await.expect("server saw the upload");
+        cancel_tx.send(true).expect("cancel the flow");
+        tokio::time::timeout(Duration::from_secs(3), relay)
+            .await
+            .expect("relay cancels promptly")
+            .expect("relay task");
+        assert!(
+            events.pop(Duration::ZERO).is_none(),
+            "cancellation does not synthesize close or abort events"
+        );
+        drop(tx);
+        server.abort();
     }
 }

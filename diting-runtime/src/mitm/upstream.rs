@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use der::Decode;
 use rustls::client::ResolvesClientCert;
@@ -19,10 +20,12 @@ pub struct UpstreamFacts {
     pub client_cert_requested: bool,
     pub extended_validation: bool,
     pub peer_leaf: Option<CertificateDer<'static>>,
+    pub negotiated_alpn: Option<Vec<u8>>,
 }
 
 pub struct UpstreamTls {
     config: Arc<ClientConfig>,
+    configs: Mutex<HashMap<Vec<Vec<u8>>, Arc<ClientConfig>>>,
 }
 
 impl UpstreamTls {
@@ -36,8 +39,12 @@ impl UpstreamTls {
             }));
         config.alpn_protocols = Vec::new();
         config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        let config = Arc::new(config);
+        let mut configs = HashMap::new();
+        configs.insert(Vec::new(), Arc::clone(&config));
         UpstreamTls {
-            config: Arc::new(config),
+            config,
+            configs: Mutex::new(configs),
         }
     }
 
@@ -45,18 +52,53 @@ impl UpstreamTls {
         Arc::clone(&self.config)
     }
 
+    /// Cached base `ClientConfig` for an ALPN offer. Connections clone this
+    /// template and install a per-connection client-certificate observer.
+    pub fn config_for_alpn(&self, alpn_protocols: &[Vec<u8>]) -> Arc<ClientConfig> {
+        let key = alpn_protocols.to_vec();
+        let mut configs = self
+            .configs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(config) = configs.get(&key) {
+            return Arc::clone(config);
+        }
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = key.clone();
+        let config = Arc::new(config);
+        configs.insert(key, Arc::clone(&config));
+        config
+    }
+
     pub async fn connect(&self, host: &str, tcp: TcpStream) -> Result<UpstreamFacts, String> {
+        self.connect_with_alpn(host, tcp, &[]).await
+    }
+
+    pub async fn connect_with_alpn(
+        &self,
+        host: &str,
+        tcp: TcpStream,
+        alpn_protocols: &[Vec<u8>],
+    ) -> Result<UpstreamFacts, String> {
         let server_name = ServerName::try_from(host.to_string())
             .map_err(|error| format!("upstream host '{host}' is not a TLS server name: {error}"))?;
         let requested = Arc::new(AtomicBool::new(false));
-        let mut config = (*self.config).clone();
+        let template = self.config_for_alpn(alpn_protocols);
+        let mut config = (*template).clone();
         config.client_auth_cert_resolver = Arc::new(NoClientCertificate {
             requested: Arc::clone(&requested),
         });
         let stream = TlsConnector::from(Arc::new(config))
             .connect(server_name, tcp)
             .await
-            .map_err(|error| format!("upstream TLS handshake with {host}: {error}"))?;
+            .map_err(|error| {
+                let prefix = if requested.load(Ordering::SeqCst) {
+                    "client-certificate (mTLS) request: "
+                } else {
+                    ""
+                };
+                format!("{prefix}upstream TLS handshake with {host}: {error}")
+            })?;
 
         let (_, session) = stream.get_ref();
         let peer_leaf = session
@@ -66,11 +108,13 @@ impl UpstreamTls {
         let extended_validation = peer_leaf
             .as_ref()
             .is_some_and(|leaf| is_extended_validation(leaf.as_ref()));
+        let negotiated_alpn = session.alpn_protocol().map(ToOwned::to_owned);
         Ok(UpstreamFacts {
             stream,
             client_cert_requested: requested.load(Ordering::SeqCst),
             extended_validation,
             peer_leaf,
+            negotiated_alpn,
         })
     }
 }

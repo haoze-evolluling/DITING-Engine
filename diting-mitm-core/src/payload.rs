@@ -1,12 +1,52 @@
 use diting_payload_core::put_text_u32 as push_text;
 
-use crate::filter::FailureReport;
+use std::collections::BTreeMap;
+
+use crate::filter::{FailureReport, FilterDiagnostics, HostListUpdate};
 
 pub const LAYOUT_VERSION: u8 = 1;
 
 const REPORT_RECORDED: u8 = 1 << 0;
 const REPORT_BLACKLISTED: u8 = 1 << 1;
 const REPORT_ADDED: u8 = 1 << 2;
+
+pub fn encode_host_list_update(update: &HostListUpdate) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + update.errors.len() * 8);
+    out.push(LAYOUT_VERSION);
+    out.extend_from_slice(&(update.accepted.min(u32::MAX as usize) as u32).to_le_bytes());
+    out.extend_from_slice(&(update.errors.len().min(u32::MAX as usize) as u32).to_le_bytes());
+    for error in &update.errors {
+        push_text(&mut out, error);
+    }
+    out
+}
+
+pub fn encode_diagnostics(diagnostics: &FilterDiagnostics) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(LAYOUT_VERSION);
+    let stats = &diagnostics.stats;
+    for value in [
+        stats.interception_checks,
+        stats.intercepted,
+        stats.bypassed,
+        stats.blacklist_hits,
+        stats.failures,
+    ] {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    encode_counts(&mut out, &diagnostics.failure_reasons);
+    encode_counts(&mut out, &diagnostics.blacklist_reasons);
+    encode_counts(&mut out, &diagnostics.outcomes);
+    out
+}
+
+fn encode_counts(out: &mut Vec<u8>, counts: &BTreeMap<String, u64>) {
+    out.extend_from_slice(&(counts.len().min(u32::MAX as usize) as u32).to_le_bytes());
+    for (key, value) in counts.iter().take(u32::MAX as usize) {
+        push_text(out, key);
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
 
 pub fn encode_report(report: &FailureReport) -> Vec<u8> {
     let mut flags = 0u8;

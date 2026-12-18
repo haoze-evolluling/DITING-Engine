@@ -6,7 +6,24 @@ use crate::netstack::flow::{FlowOutput, TcpFlow, TcpKey};
 use super::Netstack;
 
 const EXPIRE_INTERVAL: Duration = Duration::from_secs(1);
-const RECV_CHUNK: usize = 4096;
+const RECV_CHUNK: usize = crate::buffer_pool::CHUNK_BUFFER;
+const MAX_POOLED_TCP_SOCKETS: usize = 32;
+
+fn recycle_socket(
+    sockets: &mut smoltcp::iface::SocketSet<'static>,
+    pool: &mut Vec<tcp::Socket<'static>>,
+    handle: smoltcp::iface::SocketHandle,
+) {
+    let socket = sockets.remove(handle);
+    let mut socket = match socket {
+        smoltcp::socket::Socket::Tcp(socket) => socket,
+        _ => return,
+    };
+    socket.abort();
+    if pool.len() < MAX_POOLED_TCP_SOCKETS {
+        pool.push(socket);
+    }
+}
 
 #[cfg(test)]
 #[path = "tcp_output_tests.rs"]
@@ -15,6 +32,10 @@ mod output_tests;
 #[cfg(test)]
 #[path = "tcp_credit_tests.rs"]
 mod credit_tests;
+
+#[cfg(test)]
+#[path = "tcp_pool_tests.rs"]
+mod pool_tests;
 
 impl Netstack {
     pub fn take_opened(&mut self) -> Option<TcpKey> {
@@ -88,9 +109,13 @@ impl Netstack {
     pub fn tcp_remove(&mut self, key: &TcpKey) {
         if let Some(flow) = self.tcp.remove(key) {
             if !flow.closed {
-                self.sockets.remove(flow.handle);
+                recycle_socket(&mut self.sockets, &mut self.socket_pool, flow.handle);
             }
         }
+    }
+
+    pub fn pooled_tcp_sockets(&self) -> usize {
+        self.socket_pool.len()
     }
 
     pub fn abort_all_tcp(&mut self) {
@@ -149,14 +174,21 @@ impl Netstack {
             return;
         }
 
-        let mut socket = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0u8; self.limits.tcp_rx_bytes]),
-            tcp::SocketBuffer::new(vec![0u8; self.limits.tcp_tx_bytes]),
-        );
+        let mut socket = match self.socket_pool.pop() {
+            Some(socket) => socket,
+            None => tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0u8; self.limits.tcp_rx_bytes]),
+                tcp::SocketBuffer::new(vec![0u8; self.limits.tcp_tx_bytes]),
+            ),
+        };
         socket.set_keep_alive(self.limits.keepalive);
         socket.set_timeout(Some(self.limits.tcp_idle));
         if socket.listen(key.local).is_err() {
             self.stats.tcp_rejected += 1;
+            socket.abort();
+            if self.socket_pool.len() < MAX_POOLED_TCP_SOCKETS {
+                self.socket_pool.push(socket);
+            }
             return;
         }
 
@@ -171,12 +203,17 @@ impl Netstack {
         let tcp = &mut self.tcp;
         let limits = self.limits;
         let stats = &mut self.stats;
-        let mut scratch = [0u8; RECV_CHUNK];
+        let buffers = std::sync::Arc::clone(&self.buffers);
+        let socket_pool = &mut self.socket_pool;
 
         for flow in tcp.values_mut() {
             if flow.closed {
                 continue;
             }
+            if !flow.dirty && flow.upload.is_none() && !flow.recv_closed {
+                continue;
+            }
+            flow.dirty = false;
             let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
             flow.state = socket.state();
             flow.may_recv = socket.may_recv();
@@ -198,16 +235,27 @@ impl Netstack {
             let mut drained = 0usize;
             while socket.can_recv() && budget > 0 && drained < room {
                 let want = RECV_CHUNK.min(budget).min(room - drained);
-                match socket.recv_slice(&mut scratch[..want]) {
-                    Ok(0) => break,
+                let mut chunk = buffers.acquire_chunk();
+                match socket.recv_slice(&mut chunk[..want]) {
+                    Ok(0) => {
+                        buffers.release_chunk(chunk);
+                        break;
+                    }
                     Ok(read) => {
-                        flow.push_chunk(scratch[..read].to_vec());
+                        chunk.truncate(read);
+                        flow.push_chunk(chunk);
                         flow.rx_bytes += read as u64;
                         drained += read;
                         budget -= read;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        buffers.release_chunk(chunk);
+                        break;
+                    }
                 }
+            }
+            if socket.can_recv() {
+                flow.dirty = true;
             }
             if drained > 0 {
                 if let Some(gate) = &flow.upload {
@@ -222,14 +270,14 @@ impl Netstack {
                 flow.clear_recv();
                 flow.closed = true;
                 stats.tcp_aborted_overflow += 1;
-                sockets.remove(flow.handle);
+                recycle_socket(sockets, socket_pool, flow.handle);
                 continue;
             }
 
             if socket.state() == tcp::State::Closed {
                 flow.closed = true;
                 stats.tcp_closed += 1;
-                sockets.remove(flow.handle);
+                recycle_socket(sockets, socket_pool, flow.handle);
             }
         }
     }

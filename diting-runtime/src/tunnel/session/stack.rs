@@ -36,11 +36,12 @@ pub(super) fn spawn_stack(
     thread::Builder::new()
         .name("diting-tun-stack".to_string())
         .spawn(move || {
-            let mut net = Netstack::new(limits);
+            let pool = engine.buffer_pool();
+            let mut net = Netstack::with_pool(limits, Arc::clone(&pool));
             let mut flows: HashMap<TcpKey, Flow> = HashMap::new();
             let mut udp_relays: UdpRelays = HashMap::new();
             let mut udp_generation = 0u64;
-            let mut writes = WriteBacklog::default();
+            let mut writes = WriteBacklog::with_pool(pool);
             let mut tcp_output = Vec::new();
             let mut flow_tasks: JoinSet<()> = JoinSet::new();
             let mut last_publish = Instant::now();
@@ -127,9 +128,21 @@ pub(super) fn spawn_stack(
                 counters
                     .egress_dropped
                     .store(egress.dropped(), Ordering::Relaxed);
+                counters
+                    .command_dropped
+                    .store(events.command_dropped(), Ordering::Relaxed);
+                counters
+                    .command_aborts
+                    .store(events.command_aborts(), Ordering::Relaxed);
             }
 
+            for (_, flow) in flows.drain() {
+                if let Some(cancel) = flow.cancel {
+                    let _ = cancel.send(true);
+                }
+            }
             flow_tasks.abort_all();
+            engine.block_on(async { while flow_tasks.join_next().await.is_some() {} });
             flows.clear();
             udp_relays.clear();
         })
@@ -210,6 +223,6 @@ fn abort_all_flows(
         }
     }
     net.abort_all_tcp();
-    *writes = WriteBacklog::default();
+    writes.clear();
     udp_relays.clear();
 }

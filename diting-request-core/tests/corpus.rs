@@ -1,6 +1,7 @@
 use std::fs;
 
 use diting_request_core::match_rule::decide;
+use diting_request_core::rule_index::RuleIndex;
 use diting_request_core::rules::{normalize, normalize_all, Rule};
 
 fn fixtures() -> String {
@@ -86,6 +87,8 @@ fn request_decisions_match_the_old_implementation() {
         let tail = 2 + count * 2;
         let (scheme, host, path) = (&row[tail], &row[tail + 1], &row[tail + 2]);
         let decision = decide(&rules, scheme, host, path);
+        let indexed = RuleIndex::new(&rules).decide(scheme, host, path);
+        assert_eq!(indexed, decision, "{name} {scheme} {host} {path}");
         let expected_matched = row[tail + 3] == "true";
         let expected_blocked = row[tail + 4] == "true";
         assert_eq!(

@@ -1,19 +1,26 @@
+mod activity;
+pub mod cancel;
 pub mod cert;
 pub mod filter;
 pub mod handler;
 pub mod http;
 pub mod inject;
+pub mod limits;
 pub mod local;
 pub mod privacy;
 pub mod scriptlets;
+pub mod session;
 pub mod settings;
 pub mod stream;
 pub mod upstream;
 
 use std::sync::{Arc, RwLock};
 
+use tokio::sync::watch;
+
 use crate::resolver::UpstreamTrust;
 
+pub use cancel::Cancel;
 pub use cert::{CaStatus, CertStore};
 pub use filter::Filter;
 pub use settings::{HttpLogSink, MitmSettings};
@@ -28,6 +35,8 @@ pub struct Mitm {
     filter: Arc<Filter>,
     upstream: Arc<UpstreamTls>,
     blacklist_path: String,
+    close: watch::Sender<bool>,
+    sessions: Arc<limits::SessionLimiter>,
 }
 
 impl Mitm {
@@ -51,15 +60,29 @@ impl Mitm {
                 messages.push(format!("Local asset server: cert pre-gen failed: {error}"))
             }
         }
+        let (close, _) = watch::channel(false);
         Ok((
             Mitm {
                 certs,
                 filter,
                 upstream,
                 blacklist_path,
+                close,
+                sessions: limits::SessionLimiter::new(),
             },
             messages,
         ))
+    }
+
+    pub fn try_enter_session(
+        self: &Arc<Self>,
+        max_sessions: usize,
+    ) -> Option<limits::SessionPermit> {
+        self.sessions.try_enter(max_sessions)
+    }
+
+    pub fn active_sessions(&self) -> usize {
+        self.sessions.active()
     }
 
     pub fn certs(&self) -> &Arc<CertStore> {
@@ -74,12 +97,41 @@ impl Mitm {
         &self.upstream
     }
 
+    pub fn subscribe_close(&self) -> watch::Receiver<bool> {
+        self.close.subscribe()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        *self.close.borrow()
+    }
+
+    /// Cancels every connection still owned by this MITM session.
+    pub fn close(&self) {
+        let _ = self.close.send(true);
+    }
+
     pub fn ca_pem(&self) -> String {
         self.certs.ca_pem().to_string()
     }
 
     pub fn blacklist_path(&self) -> &str {
         &self.blacklist_path
+    }
+
+    pub fn set_host_list(&self, content: &str) -> Result<usize, String> {
+        self.filter.set_host_list(content)
+    }
+
+    pub fn set_host_list_detailed(&self, content: &str) -> diting_mitm_core::HostListUpdate {
+        self.filter.set_host_list_detailed(content)
+    }
+
+    pub fn filter_stats(&self) -> diting_mitm_core::FilterStats {
+        self.filter.stats()
+    }
+
+    pub fn diagnostics(&self) -> diting_mitm_core::FilterDiagnostics {
+        self.filter.diagnostics()
     }
 }
 
@@ -124,6 +176,40 @@ impl MitmState {
             .is_some()
     }
 
+    /// Replace the host/port interception scope for the active session.
+    /// Existing sessions keep their current stream and observe the new scope
+    /// on their next interception decision.
+    pub fn set_host_list(&self, content: &str) -> Result<usize, String> {
+        self.session()
+            .ok_or_else(|| "MITM session is not active".to_string())?
+            .set_host_list(content)
+    }
+
+    pub fn set_host_list_detailed(
+        &self,
+        content: &str,
+    ) -> Result<diting_mitm_core::HostListUpdate, String> {
+        self.session()
+            .ok_or_else(|| "MITM session is not active".to_string())
+            .map(|session| session.set_host_list_detailed(content))
+    }
+
+    pub fn filter_stats(&self) -> Option<diting_mitm_core::FilterStats> {
+        self.session().map(|session| session.filter_stats())
+    }
+
+    pub fn set_limits_json(&self, payload: &str) -> Result<(), String> {
+        self.settings.set_limits_json(payload)
+    }
+
+    pub fn set_memory_pressure(&self, pressure: limits::MemoryPressure) {
+        self.settings.set_memory_pressure(pressure);
+    }
+
+    pub fn diagnostics(&self) -> Option<diting_mitm_core::FilterDiagnostics> {
+        self.session().map(|session| session.diagnostics())
+    }
+
     pub fn start(&self, cert_dir: &str, trust: &UpstreamTrust) -> (String, Vec<String>) {
         match Mitm::start(cert_dir, trust) {
             Ok((mitm, messages)) => {
@@ -142,10 +228,14 @@ impl MitmState {
     }
 
     pub fn stop(&self) {
-        self.session
+        let session = self
+            .session
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .take();
+        if let Some(mitm) = session {
+            mitm.close();
+        }
     }
 }
 

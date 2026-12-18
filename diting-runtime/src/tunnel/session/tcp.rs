@@ -76,16 +76,18 @@ pub(super) fn open_tcp_flow(
             let task_events = Arc::clone(events);
             let task_counters = Arc::clone(counters);
             let task_context = context.clone();
+            let (cancel_tx, cancel_rx) = watch::channel(false);
             spawn_flow(
                 engine,
                 flow_tasks,
-                crate::mitm::handler::handle_tcp(
+                crate::mitm::handler::handle_tcp_cancellable(
                     Arc::clone(engine),
                     task_events,
                     task_counters,
                     key,
                     task_context,
                     rx,
+                    cancel_rx,
                 ),
             );
             flows.insert(
@@ -93,7 +95,7 @@ pub(super) fn open_tcp_flow(
                 Flow {
                     tx,
                     context,
-                    cancel: None,
+                    cancel: Some(cancel_tx),
                 },
             );
         }

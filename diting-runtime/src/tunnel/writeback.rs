@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::Semaphore;
 
+use crate::buffer_pool::BufferPool;
 use crate::netstack::{Netstack, TcpKey};
 
 pub const MAX_PENDING_WRITE: usize = 1 << 20;
@@ -22,9 +23,30 @@ struct Entry {
 #[derive(Default)]
 pub struct WriteBacklog {
     entries: HashMap<TcpKey, Entry>,
+    pool: Option<Arc<BufferPool>>,
 }
 
 impl WriteBacklog {
+    pub fn with_pool(pool: Arc<BufferPool>) -> Self {
+        Self {
+            entries: HashMap::new(),
+            pool: Some(pool),
+        }
+    }
+
+    /// Drops every pending write, closing its credit and returning pooled
+    /// buffers without losing the configured pool.
+    pub fn clear(&mut self) {
+        for (_, mut entry) in self.entries.drain() {
+            if let Some(credit) = entry.credit.take() {
+                credit.close();
+            }
+            if let Some(pool) = &self.pool {
+                pool.release(std::mem::take(&mut entry.data));
+            }
+        }
+    }
+
     pub fn enqueue(
         &mut self,
         key: TcpKey,
@@ -32,9 +54,10 @@ impl WriteBacklog {
         credit: Option<Arc<Semaphore>>,
         net: &mut Netstack,
     ) -> bool {
+        let pool = self.pool.clone();
         let entry = self.entry_with_credit(key, credit);
         entry.data.extend_from_slice(data);
-        flush(&key, entry, net);
+        flush(&key, entry, net, pool.as_deref());
         entry.data.len() - entry.at > MAX_PENDING_WRITE
     }
 
@@ -45,13 +68,14 @@ impl WriteBacklog {
         credit: Option<Arc<Semaphore>>,
         net: &mut Netstack,
     ) -> bool {
+        let pool = self.pool.clone();
         let entry = self.entry_with_credit(key, credit);
         if entry.data.is_empty() && !data.is_empty() {
             entry.data = data;
         } else {
             entry.data.extend_from_slice(&data);
         }
-        flush(&key, entry, net);
+        flush(&key, entry, net, pool.as_deref());
         entry.data.len() - entry.at > MAX_PENDING_WRITE
     }
 
@@ -64,25 +88,30 @@ impl WriteBacklog {
     }
 
     pub fn close(&mut self, key: TcpKey, net: &mut Netstack) {
+        let pool = self.pool.clone();
         match self.entries.get_mut(&key) {
             Some(entry) => {
                 entry.close_after_pending = true;
-                flush(&key, entry, net);
+                flush(&key, entry, net, pool.as_deref());
             }
             None => net.tcp_close_write_now(&key),
         }
     }
 
     pub fn flush_all(&mut self, net: &mut Netstack) {
+        let pool = self.pool.clone();
         for (key, entry) in self.entries.iter_mut() {
-            flush(key, entry, net);
+            flush(key, entry, net, pool.as_deref());
         }
     }
 
     pub fn forget(&mut self, key: &TcpKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            if let Some(credit) = entry.credit {
+        if let Some(mut entry) = self.entries.remove(key) {
+            if let Some(credit) = entry.credit.take() {
                 credit.close();
+            }
+            if let Some(pool) = &self.pool {
+                pool.release(std::mem::take(&mut entry.data));
             }
         }
     }
@@ -90,15 +119,18 @@ impl WriteBacklog {
 
 impl Drop for WriteBacklog {
     fn drop(&mut self) {
-        for (_, entry) in self.entries.drain() {
-            if let Some(credit) = entry.credit {
+        for (_, mut entry) in self.entries.drain() {
+            if let Some(credit) = entry.credit.take() {
                 credit.close();
+            }
+            if let Some(pool) = &self.pool {
+                pool.release(std::mem::take(&mut entry.data));
             }
         }
     }
 }
 
-fn flush(key: &TcpKey, entry: &mut Entry, net: &mut Netstack) {
+fn flush(key: &TcpKey, entry: &mut Entry, net: &mut Netstack, pool: Option<&BufferPool>) {
     let before = entry.at;
     while entry.at < entry.data.len() {
         let now = crate::netstack::now();
@@ -120,6 +152,14 @@ fn flush(key: &TcpKey, entry: &mut Entry, net: &mut Netstack) {
     if entry.at == entry.data.len() {
         entry.data.clear();
         entry.at = 0;
+        if flushed > 0 {
+            if let Some(pool) = pool {
+                let buffer = std::mem::take(&mut entry.data);
+                if !buffer.is_empty() || buffer.capacity() > 0 {
+                    pool.release(buffer);
+                }
+            }
+        }
         if entry.close_after_pending {
             entry.close_after_pending = false;
             net.tcp_close_write_now(key);

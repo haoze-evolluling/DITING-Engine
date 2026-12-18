@@ -12,6 +12,12 @@ Pin a commit with rev when an application needs a reproducible dependency update
 
 See diting-runtime/README.md for engine setup, host capabilities, and the integration example.
 
+HTTPS MITM interception configuration, protocol support (HTTP/1.1, HTTP/2,
+WebSocket upgrades), limits/degradation semantics and compatibility notes are
+documented in the "MITM (HTTPS) interception" section of diting-runtime/README.md.
+Performance and allocation baselines, benchmark commands and regression rules
+live in docs/performance.md.
+
 ## Development
 
 Run cargo fmt --all --check, cargo test --workspace, and cargo clippy --workspace --all-targets -- -D warnings from this repository root.

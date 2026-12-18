@@ -224,6 +224,13 @@ fn dns_names_follow_the_old_wildcard_rule() {
 }
 
 #[test]
+fn ip_hosts_use_ip_san_without_a_dns_wildcard() {
+    let names = dns_names("192.0.2.10").expect("IP SAN");
+    assert_eq!(names.len(), 1);
+    assert!(matches!(names[0], GeneralName::IpAddress(_)));
+}
+
+#[test]
 fn load_rejects_a_foreign_subject() {
     let generated = CertAuthority::generate(NOW).expect("generate");
     let cert = generated.authority.ca_certificate();
@@ -360,4 +367,21 @@ fn validity_helpers_round_trip_dates() {
 fn time_before_the_epoch_is_refused() {
     assert!(unix_to_time(-1).is_err());
     assert!(CertAuthority::generate(-10).is_err());
+}
+
+#[test]
+fn leaves_share_the_leaf_key_and_can_carry_policy_oids() {
+    let authority = authority();
+    let first = authority.issue("a.example.com", NOW).expect("issue a");
+    let second = authority.issue("b.example.com", NOW).expect("issue b");
+    assert_eq!(first.key_pem, second.key_pem);
+    assert_eq!(first.key_pem, authority.leaf_key_pem().expect("leaf key"));
+    let ev = authority
+        .issue_with_policies("ev.example.com", NOW, &["2.23.140.1.1"])
+        .expect("issue ev");
+    let cert = certificate(&ev.chain_pem);
+    let policies: x509_cert::ext::pkix::certpolicy::CertificatePolicies =
+        extension(&cert).expect("certificate policies");
+    assert_eq!(policies.0.len(), 1);
+    assert_eq!(policies.0[0].policy_identifier.to_string(), "2.23.140.1.1");
 }

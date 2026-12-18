@@ -1,18 +1,23 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use diting_cert_core::ca::{CertAuthority, IssuedLeaf};
 use rustls::crypto::ring;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::server::{
+    ClientHello, ResolvesServerCert, ServerSessionMemoryCache, StoresServerSessions,
+};
 use rustls::sign::CertifiedKey;
 use rustls::ServerConfig;
 
 pub const ALPN: &[u8] = b"http/1.1";
 pub const RENEW_MARGIN_SECS: i64 = 5 * 60;
 pub const MAX_CACHED_LEAVES: usize = 512;
+pub const MAX_CACHED_CONFIGS: usize = 1024;
+pub const MAX_CACHED_LEAF_BYTES: usize = 8 * 1024 * 1024;
 const CA_CERT_MODE: u32 = 0o644;
 const CA_KEY_MODE: u32 = 0o600;
 
@@ -45,19 +50,48 @@ impl CaStatus {
 struct CachedLeaf {
     key: Arc<CertifiedKey>,
     not_after_unix: i64,
+    last_used: u64,
+}
+
+type ServerConfigKey = (Option<String>, Vec<Vec<u8>>);
+
+struct ConfigEntry {
+    config: Arc<ServerConfig>,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct ConfigCache {
+    entries: HashMap<ServerConfigKey, ConfigEntry>,
+    clock: u64,
 }
 
 pub struct CertStore {
     authority: CertAuthority,
     leaves: Mutex<HashMap<String, CachedLeaf>>,
+    configs: Mutex<ConfigCache>,
+    sessions: Mutex<HashMap<String, Arc<dyn StoresServerSessions>>>,
+    leaf_signing: Option<Arc<dyn rustls::sign::SigningKey>>,
+    flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    use_clock: AtomicU64,
     minted: Mutex<u64>,
 }
 
 impl CertStore {
     pub fn new(authority: CertAuthority) -> CertStore {
+        let leaf_signing = authority
+            .leaf_key_pem()
+            .ok()
+            .and_then(|pem| parse_key(&pem).ok())
+            .and_then(|key| ring::sign::any_ecdsa_type(&key).ok());
         CertStore {
             authority,
             leaves: Mutex::new(HashMap::new()),
+            configs: Mutex::new(ConfigCache::default()),
+            sessions: Mutex::new(HashMap::new()),
+            leaf_signing,
+            flights: Mutex::new(HashMap::new()),
+            use_clock: AtomicU64::new(0),
             minted: Mutex::new(0),
         }
     }
@@ -68,9 +102,13 @@ impl CertStore {
         let now = super::now_ms() / 1000;
 
         let mut failure = None;
+        let marker = Path::new(cert_dir).join(CA_SAVE_MARKER);
         if cert_path.is_file() && key_path.is_file() {
             match load(&cert_path, &key_path, now) {
-                Ok(authority) => return Ok((CertStore::new(authority), CaStatus::Loaded)),
+                Ok(authority) => {
+                    let _ = fs::remove_file(&marker);
+                    return Ok((CertStore::new(authority), CaStatus::Loaded));
+                }
                 Err(error) => failure = Some(error),
             }
         }
@@ -118,42 +156,129 @@ impl CertStore {
         self.leaf_for(host, super::now_ms() / 1000).map(|_| ())
     }
 
+    /// Mint and parse a leaf away from Tokio's worker threads before the
+    /// synchronous rustls certificate resolver is entered during handshake.
+    pub async fn prepare_leaf(self: &Arc<Self>, host: String) -> Result<(), String> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.warm(&host))
+            .await
+            .map_err(|error| format!("leaf preparation task failed: {error}"))?
+    }
+
     pub fn leaf_for(&self, host: &str, now_unix: i64) -> Result<Arc<CertifiedKey>, String> {
         if host.trim().is_empty() {
             return Err("cannot mint a certificate for an empty host".to_string());
         }
-        let mut cache = self.lock();
-        if let Some(cached) = cache.get(host) {
-            if now_unix < cached.not_after_unix - RENEW_MARGIN_SECS {
-                return Ok(Arc::clone(&cached.key));
+        let flight = {
+            let mut flights = self
+                .flights
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            Arc::clone(flights.entry(host.to_string()).or_default())
+        };
+        let _flight = flight.lock().unwrap_or_else(|error| error.into_inner());
+        let used = self
+            .use_clock
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        {
+            let mut cache = self.lock();
+            if let Some(cached) = cache.get_mut(host) {
+                if now_unix < cached.not_after_unix - RENEW_MARGIN_SECS {
+                    cached.last_used = used;
+                    let key = Arc::clone(&cached.key);
+                    drop(cache);
+                    drop(_flight);
+                    self.remove_flight(host, &flight);
+                    return Ok(key);
+                }
+                cache.remove(host);
             }
-            cache.remove(host);
         }
-
-        let issued = self.authority.issue(host, now_unix)?;
-        let not_after_unix = issued.not_after_unix;
-        let key = Arc::new(certified_key(&issued)?);
-        if cache.len() >= MAX_CACHED_LEAVES {
-            cache.retain(|_, leaf| now_unix < leaf.not_after_unix - RENEW_MARGIN_SECS);
-            if cache.len() >= MAX_CACHED_LEAVES {
-                cache.clear();
+        let issued = match self.authority.issue(host, now_unix) {
+            Ok(issued) => issued,
+            Err(error) => {
+                drop(_flight);
+                self.remove_flight(host, &flight);
+                return Err(error);
             }
+        };
+        let not_after_unix = issued.not_after_unix;
+        let key = match certified_key(&issued, self.leaf_signing.as_ref()) {
+            Ok(key) => Arc::new(key),
+            Err(error) => {
+                drop(_flight);
+                self.remove_flight(host, &flight);
+                return Err(error);
+            }
+        };
+        let mut cache = self.lock();
+        let new_bytes = key.cert.iter().map(|cert| cert.len()).sum::<usize>();
+        cache.retain(|_, leaf| now_unix < leaf.not_after_unix - RENEW_MARGIN_SECS);
+        while cache.len() >= MAX_CACHED_LEAVES
+            || cached_leaf_bytes(&cache).saturating_add(new_bytes) > MAX_CACHED_LEAF_BYTES
+        {
+            let Some(oldest) = cache
+                .iter()
+                .min_by_key(|(_, leaf)| leaf.last_used)
+                .map(|(host, _)| host.clone())
+            else {
+                break;
+            };
+            cache.remove(&oldest);
         }
         cache.insert(
             host.to_string(),
             CachedLeaf {
                 key: Arc::clone(&key),
                 not_after_unix,
+                last_used: used,
             },
         );
         *self
             .minted
             .lock()
             .unwrap_or_else(|error| error.into_inner()) += 1;
+        drop(cache);
+        drop(_flight);
+        self.remove_flight(host, &flight);
         Ok(key)
     }
 
+    fn remove_flight(&self, host: &str, flight: &Arc<Mutex<()>>) {
+        let mut flights = self
+            .flights
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if Arc::strong_count(flight) == 2
+            && flights
+                .get(host)
+                .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            flights.remove(host);
+        }
+    }
+
     pub fn server_config(self: &Arc<Self>, default_host: Option<&str>) -> Arc<ServerConfig> {
+        self.server_config_for_alpn(default_host, &[b"http/1.1".to_vec()])
+    }
+
+    pub fn server_config_for_alpn(
+        self: &Arc<Self>,
+        default_host: Option<&str>,
+        alpn_protocols: &[Vec<u8>],
+    ) -> Arc<ServerConfig> {
+        let key = (default_host.map(str::to_string), alpn_protocols.to_vec());
+        let mut cache = self
+            .configs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.clock = cache.clock.wrapping_add(1);
+        let used = cache.clock;
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.last_used = used;
+            return Arc::clone(&entry.config);
+        }
         let mut config = ServerConfig::builder_with_provider(super::provider())
             .with_safe_default_protocol_versions()
             .expect("the ring provider supports the default TLS versions")
@@ -162,8 +287,57 @@ impl CertStore {
                 store: Arc::clone(self),
                 default_host: default_host.map(str::to_string),
             }));
-        config.alpn_protocols = vec![ALPN.to_vec()];
-        Arc::new(config)
+        config.alpn_protocols = key.1.clone();
+        let storage_host = key.0.clone().unwrap_or_default();
+        config.session_storage = self.session_storage_for(&storage_host);
+        let config = Arc::new(config);
+        if cache.entries.len() >= MAX_CACHED_CONFIGS {
+            if let Some(oldest) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(old_key, _)| old_key.clone())
+            {
+                cache.entries.remove(&oldest);
+                let still_used = cache.entries.keys().any(|(host, _)| {
+                    host.as_deref().unwrap_or("") == oldest.0.as_deref().unwrap_or("")
+                });
+                if !still_used {
+                    self.sessions
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .remove(oldest.0.as_deref().unwrap_or(""));
+                }
+            }
+        }
+        cache.entries.insert(
+            key,
+            ConfigEntry {
+                config: Arc::clone(&config),
+                last_used: used,
+            },
+        );
+        config
+    }
+
+    fn session_storage_for(&self, host: &str) -> Arc<dyn StoresServerSessions> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let storage = sessions.entry(host.to_string()).or_insert_with(|| {
+            let store: Arc<dyn StoresServerSessions> = ServerSessionMemoryCache::new(256);
+            store
+        });
+        Arc::clone(storage)
+    }
+
+    pub fn cached_configs_len(&self) -> usize {
+        self.configs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entries
+            .len()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, CachedLeaf>> {
@@ -171,6 +345,14 @@ impl CertStore {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
+}
+
+fn cached_leaf_bytes(cache: &HashMap<String, CachedLeaf>) -> usize {
+    cache
+        .values()
+        .flat_map(|leaf| leaf.key.cert.iter())
+        .map(|cert| cert.len())
+        .sum()
 }
 
 struct HostResolver {
@@ -205,6 +387,8 @@ fn load(cert_path: &Path, key_path: &Path, now_unix: i64) -> Result<CertAuthorit
     CertAuthority::load(&cert_pem, &key_pem, now_unix)
 }
 
+const CA_SAVE_MARKER: &str = ".ca-save.txn";
+
 fn save(
     cert_dir: &str,
     cert_path: &Path,
@@ -213,11 +397,60 @@ fn save(
     key_pem: &str,
 ) -> Result<(), String> {
     fs::create_dir_all(cert_dir).map_err(|error| format!("create {cert_dir}: {error}"))?;
-    fs::write(cert_path, cert_pem).map_err(|error| format!("write CA cert: {error}"))?;
-    fs::write(key_path, key_pem).map_err(|error| format!("write CA key: {error}"))?;
-    set_mode(cert_path, CA_CERT_MODE);
-    set_mode(key_path, CA_KEY_MODE);
-    Ok(())
+    let nonce = format!("{}.{}", std::process::id(), super::now_ms());
+    let cert_tmp = cert_path.with_extension(format!("crt.{nonce}.tmp"));
+    let key_tmp = key_path.with_extension(format!("key.{nonce}.tmp"));
+    let marker = Path::new(cert_dir).join(CA_SAVE_MARKER);
+    let old_cert = fs::read(cert_path).ok();
+    let old_key = fs::read(key_path).ok();
+    let result = (|| {
+        fs::write(&cert_tmp, cert_pem).map_err(|error| format!("write CA cert: {error}"))?;
+        fs::write(&key_tmp, key_pem).map_err(|error| format!("write CA key: {error}"))?;
+        set_mode(&cert_tmp, CA_CERT_MODE);
+        set_mode(&key_tmp, CA_KEY_MODE);
+        fs::write(&marker, nonce.as_bytes())
+            .map_err(|error| format!("write CA marker: {error}"))?;
+        atomic_replace(&key_tmp, key_path).map_err(|error| format!("rename CA key: {error}"))?;
+        atomic_replace(&cert_tmp, cert_path).map_err(|error| format!("rename CA cert: {error}"))?;
+        Ok::<(), String>(())
+    })();
+    if result.is_err() {
+        if let Some(bytes) = old_key.as_deref() {
+            let _ = restore_file(key_path, bytes, CA_KEY_MODE);
+        }
+        if let Some(bytes) = old_cert.as_deref() {
+            let _ = restore_file(cert_path, bytes, CA_CERT_MODE);
+        }
+    }
+    let _ = fs::remove_file(&cert_tmp);
+    let _ = fs::remove_file(&key_tmp);
+    if result.is_ok() {
+        let _ = fs::remove_file(&marker);
+    }
+    result
+}
+
+fn restore_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    let temp = path.with_extension(format!("restore.{}", std::process::id()));
+    fs::write(&temp, bytes)?;
+    set_mode(&temp, mode);
+    let result = atomic_replace(&temp, path);
+    let _ = fs::remove_file(&temp);
+    result
+}
+
+fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            if to.exists() {
+                fs::remove_file(to)?;
+                fs::rename(from, to)
+            } else {
+                Err(first)
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -229,14 +462,22 @@ fn set_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) {}
 
-fn certified_key(issued: &IssuedLeaf) -> Result<CertifiedKey, String> {
+fn certified_key(
+    issued: &IssuedLeaf,
+    shared: Option<&Arc<dyn rustls::sign::SigningKey>>,
+) -> Result<CertifiedKey, String> {
     let chain = parse_certs(&issued.chain_pem)?;
     if chain.is_empty() {
         return Err("minted chain is empty".to_string());
     }
-    let key = parse_key(&issued.key_pem)?;
-    let signing = ring::sign::any_ecdsa_type(&key)
-        .map_err(|error| format!("minted leaf key is not usable for signing: {error}"))?;
+    let signing = match shared {
+        Some(signing) => Arc::clone(signing),
+        None => {
+            let key = parse_key(&issued.key_pem)?;
+            ring::sign::any_ecdsa_type(&key)
+                .map_err(|error| format!("minted leaf key is not usable for signing: {error}"))?
+        }
+    };
     Ok(CertifiedKey::new(chain, signing))
 }
 
@@ -317,6 +558,24 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_requests_for_one_host_share_a_single_mint() {
+        let store = store();
+        let now = super::super::now_ms() / 1000;
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || store.leaf_for("parallel.test", now).expect("mint"))
+            })
+            .collect();
+        let leaves: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().expect("worker"))
+            .collect();
+        assert!(leaves.iter().all(|leaf| Arc::ptr_eq(&leaves[0], leaf)));
+        assert_eq!(store.minted_count(), 1);
+    }
+
+    #[test]
     fn a_leaf_is_renewed_five_minutes_before_it_expires() {
         let store = store();
         let now = super::super::now_ms() / 1000;
@@ -367,5 +626,135 @@ mod tests {
         let store = store();
         let config = store.server_config(Some("flow.test"));
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
+    }
+
+    #[test]
+    fn server_configs_are_cached_by_host_and_alpn() {
+        let store = store();
+        let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let first = store.server_config_for_alpn(Some("flow.test"), &alpn);
+        let second = store.server_config_for_alpn(Some("flow.test"), &alpn);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.alpn_protocols, alpn);
+    }
+    #[test]
+    fn different_hosts_are_minted_without_blocking_each_other() {
+        let store = store();
+        let now = super::super::now_ms() / 1000;
+        let hosts: Vec<String> = (0..8)
+            .map(|index| format!("parallel-{index}.test"))
+            .collect();
+        let workers: Vec<_> = hosts
+            .iter()
+            .cloned()
+            .map(|host| {
+                let store = Arc::clone(&store);
+                std::thread::spawn(move || store.leaf_for(&host, now).expect("mint"))
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("worker");
+        }
+        assert_eq!(store.minted_count(), hosts.len() as u64);
+        assert_eq!(store.cached_len(), hosts.len());
+    }
+
+    #[test]
+    fn a_mismatched_cert_and_key_pair_is_regenerated() {
+        let first_dir = scratch("pair-first");
+        let second_dir = scratch("pair-second");
+        let (first, _) = CertStore::load_or_generate(&first_dir).expect("first CA");
+        let (second, _) = CertStore::load_or_generate(&second_dir).expect("second CA");
+        fs::copy(
+            Path::new(&second_dir).join(super::super::CA_KEY_FILE),
+            Path::new(&first_dir).join(super::super::CA_KEY_FILE),
+        )
+        .expect("overwrite key with a different CA");
+        let first_pem = first.ca_pem().to_string();
+        let (repaired, status) = CertStore::load_or_generate(&first_dir).expect("repair");
+        assert!(matches!(status, CaStatus::Regenerated(_)), "{status:?}");
+        assert_ne!(repaired.ca_pem(), first_pem);
+        assert_ne!(second.ca_pem(), repaired.ca_pem());
+        let (_, reloaded) = CertStore::load_or_generate(&first_dir).expect("reload");
+        assert_eq!(reloaded, CaStatus::Loaded);
+        let _ = fs::remove_dir_all(&first_dir);
+        let _ = fs::remove_dir_all(&second_dir);
+    }
+
+    #[test]
+    fn configs_for_one_host_share_session_storage_and_respect_the_lru() {
+        let store = store();
+        let h1 = store.server_config_for_alpn(Some("resume.test"), &[b"http/1.1".to_vec()]);
+        let h2 = store.server_config_for_alpn(Some("resume.test"), &[b"h2".to_vec()]);
+        assert!(Arc::ptr_eq(&h1.session_storage, &h2.session_storage));
+        let other = store.server_config_for_alpn(Some("other.test"), &[b"http/1.1".to_vec()]);
+        assert!(!Arc::ptr_eq(&h1.session_storage, &other.session_storage));
+
+        let first = store.server_config_for_alpn(Some("lru-0.test"), &[b"http/1.1".to_vec()]);
+        for index in 1..MAX_CACHED_CONFIGS {
+            let host = format!("lru-{index}.test");
+            store.server_config_for_alpn(Some(&host), &[b"http/1.1".to_vec()]);
+        }
+        assert_eq!(store.cached_configs_len(), MAX_CACHED_CONFIGS);
+        let extra = store.server_config_for_alpn(Some("lru-extra.test"), &[b"http/1.1".to_vec()]);
+        assert!(store.cached_configs_len() <= MAX_CACHED_CONFIGS);
+        let again = store.server_config_for_alpn(Some("lru-0.test"), &[b"http/1.1".to_vec()]);
+        assert!(
+            !Arc::ptr_eq(&first, &again),
+            "the oldest config was evicted"
+        );
+        assert!(!Arc::ptr_eq(&first, &extra));
+    }
+
+    #[tokio::test]
+    async fn a_client_can_resume_a_tls_session_with_the_same_leaf_config() {
+        let store = store();
+        let config = store.server_config_for_alpn(Some("resume.test"), &[b"http/1.1".to_vec()]);
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(store.authority().ca_der().to_vec()))
+            .expect("trust the test CA");
+        let mut client = rustls::ClientConfig::builder_with_provider(super::super::provider())
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        let client = Arc::new(client);
+        assert!(!exchange(config.clone(), client.clone(), "resume.test").await);
+        assert!(
+            exchange(config, client, "resume.test").await,
+            "the second handshake resumes the cached session"
+        );
+    }
+
+    async fn exchange(
+        server: Arc<ServerConfig>,
+        client: Arc<rustls::ClientConfig>,
+        host: &str,
+    ) -> bool {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        let server_task = tokio::spawn(async move {
+            let mut stream = acceptor.accept(server_io).await.expect("server handshake");
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).await.expect("read ping");
+            stream.write_all(b"p").await.expect("write pong");
+            let _ = stream.shutdown().await;
+        });
+        let connector = tokio_rustls::TlsConnector::from(client);
+        let name = rustls::pki_types::ServerName::try_from(host.to_string()).expect("name");
+        let mut stream = connector
+            .connect(name, client_io)
+            .await
+            .expect("client handshake");
+        stream.write_all(b"x").await.expect("write ping");
+        let mut reply = Vec::new();
+        stream.read_to_end(&mut reply).await.expect("read pong");
+        assert_eq!(reply, b"p");
+        let resumed = stream.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed);
+        server_task.await.expect("server task");
+        resumed
     }
 }

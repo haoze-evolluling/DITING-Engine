@@ -259,3 +259,47 @@ fn the_persistent_list_crosses_the_boundary() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn detailed_host_list_and_diagnostics_cross_the_boundary() {
+    let filter = Handle::new();
+    unsafe {
+        let content = "good.example:443\nbad host\n";
+        let (content_ptr, content_len) = bytes(content);
+        let mut payload: *mut u8 = std::ptr::null_mut();
+        let mut payload_len = 0usize;
+        let accepted = diting_mitm_set_host_list_detailed(
+            filter.0,
+            content_ptr,
+            content_len,
+            &mut payload,
+            &mut payload_len,
+        );
+        assert_eq!(accepted, 1);
+        let data = take_payload(payload, payload_len);
+        assert_eq!(data[0], 1);
+        assert_eq!(u32::from_le_bytes(data[1..5].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(data[5..9].try_into().unwrap()), 1);
+        let error_len = u32::from_le_bytes(data[9..13].try_into().unwrap()) as usize;
+        let error = std::str::from_utf8(&data[13..13 + error_len]).expect("UTF-8 error");
+        assert!(error.contains("line 2"), "{error:?}");
+        assert_eq!(data.len(), 13 + error_len);
+        assert!(allows(filter.0, "good.example", 0));
+        assert!(!allows(filter.0, "other.example", 0));
+    }
+
+    let filter = Handle::new();
+    unsafe {
+        blacklist(filter.0, "ev.example", "EV certificate", 0).expect("blacklist");
+        blacklist(filter.0, "ev.example", "other", 0);
+        let mut payload: *mut u8 = std::ptr::null_mut();
+        let mut payload_len = 0usize;
+        assert_eq!(
+            diting_mitm_diagnostics(filter.0, &mut payload, &mut payload_len),
+            1
+        );
+        let data = take_payload(payload, payload_len);
+        assert_eq!(data[0], 1);
+        assert!(data.len() > 1 + 5 * 8 + 12);
+    }
+}

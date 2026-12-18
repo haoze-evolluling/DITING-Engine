@@ -10,6 +10,7 @@ use crate::netstack::TcpKey;
 use crate::tunnel::ring::BoundedRing;
 
 const COMMAND_HIGH_WATER: usize = 16 * 1024;
+const COMMAND_OVERFLOW_LIMIT: usize = 4 * 1024;
 
 #[derive(Debug)]
 pub enum Event {
@@ -36,6 +37,8 @@ pub struct Events {
     overflow_len: AtomicUsize,
     prefer_packet: AtomicBool,
     dropped: AtomicU64,
+    command_dropped: AtomicU64,
+    command_aborts: AtomicU64,
     closed: AtomicBool,
     sleeping: AtomicBool,
     wait_lock: Mutex<()>,
@@ -51,6 +54,8 @@ impl Events {
             overflow_len: AtomicUsize::new(0),
             prefer_packet: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
+            command_dropped: AtomicU64::new(0),
+            command_aborts: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             sleeping: AtomicBool::new(false),
             wait_lock: Mutex::new(()),
@@ -70,26 +75,56 @@ impl Events {
     }
 
     pub fn push_command(&self, event: Event) {
+        let _ = self.try_push_command(event);
+    }
+
+    /// Enqueues a command unless the bounded overflow buffer is exhausted.
+    /// Returns `false` when the event was rejected so callers holding credit
+    /// can fail their flow instead of silently dropping bytes.
+    pub fn try_push_command(&self, event: Event) -> bool {
         if self.closed.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         if matches!(event, Event::Datagram { .. }) && self.len() >= COMMAND_HIGH_WATER {
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         if let Err(event) = self.commands.try_push(event) {
             if matches!(event, Event::Datagram { .. }) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             let mut overflow = self
                 .overflow
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            if overflow.len() >= COMMAND_OVERFLOW_LIMIT {
+                drop(overflow);
+                self.reject_overflow_event(event);
+                return false;
+            }
             overflow.push_back(event);
             self.overflow_len.fetch_add(1, Ordering::Release);
         }
         self.wake();
+        true
+    }
+
+    fn reject_overflow_event(&self, event: Event) {
+        self.command_dropped.fetch_add(1, Ordering::Relaxed);
+        match event {
+            Event::Write(_, _, Some(credit)) => {
+                credit.close();
+                self.command_aborts.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::Write(_, _, None) | Event::CloseWrite(_) | Event::Abort(_) => {
+                self.command_aborts.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::Datagram { .. } => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::Packet(_) | Event::AbortAll | Event::UdpExpire { .. } => {}
+        }
     }
 
     pub fn pop(&self, timeout: Duration) -> Option<Event> {
@@ -138,6 +173,18 @@ impl Events {
 
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn command_dropped(&self) -> u64 {
+        self.command_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn command_aborts(&self) -> u64 {
+        self.command_aborts.load(Ordering::Relaxed)
+    }
+
+    pub fn overflow_limit(&self) -> usize {
+        COMMAND_OVERFLOW_LIMIT
     }
 
     pub fn len(&self) -> usize {
@@ -342,6 +389,28 @@ mod tests {
         );
         events.push_command(Event::Abort(key));
         assert_eq!(events.len(), 3);
+    }
+
+    #[test]
+    fn command_overflow_is_bounded_and_rejected_writes_are_aborted() {
+        let events = Events::new(2);
+        let key = TcpKey::new(
+            "10.0.0.1:53".parse().expect("local"),
+            "10.0.0.2:1234".parse().expect("remote"),
+        );
+        let total = COMMAND_HIGH_WATER + COMMAND_OVERFLOW_LIMIT;
+        for _ in 0..total {
+            assert!(events.try_push_command(Event::CloseWrite(key)));
+        }
+        assert_eq!(events.len(), total);
+        let credit = Arc::new(Semaphore::new(1));
+        assert!(!events.try_push_command(Event::Write(key, vec![1, 2], Some(Arc::clone(&credit)))));
+        assert_eq!(events.len(), total, "overflow never grows past its bound");
+        assert_eq!(events.command_dropped(), 1);
+        assert_eq!(events.command_aborts(), 1);
+        assert!(credit.is_closed(), "the rejected writer is released");
+        assert!(!events.try_push_command(Event::Abort(key)));
+        assert_eq!(events.command_dropped(), 2);
     }
 
     #[test]

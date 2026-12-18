@@ -1,18 +1,16 @@
-use std::convert::Infallible;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::Mutex;
 
 use crate::engine::Engine;
-use crate::mitm::inject;
+use crate::mitm::cancel::Cancel;
 use crate::mitm::local;
+use crate::mitm::session::{Session, SessionConfig, UpstreamDialer};
+use crate::outbound::Route;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type ResponseBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
@@ -57,11 +55,6 @@ pub struct Relay {
     protocol: Protocol,
 }
 
-enum Blocked {
-    Request(String),
-    Domain(String),
-}
-
 impl Relay {
     pub fn new(
         engine: Arc<Engine>,
@@ -82,143 +75,94 @@ impl Relay {
         C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
         U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (send, connection) = hyper::client::conn::http1::handshake(TokioIo::new(upstream))
+        self.serve_with_protocol(client, upstream, false, false)
             .await
-            .map_err(|error| -> BoxError { Box::new(error) })?;
-        let upstream = Arc::new(Mutex::new(send));
-        let driver = tokio::spawn(async move {
-            let _ = connection.await;
-        });
+    }
 
-        let relay = Arc::new(self);
-        let service = service_fn(move |request: Request<Incoming>| {
-            let relay = Arc::clone(&relay);
-            let upstream = Arc::clone(&upstream);
-            async move {
-                let response = relay.handle(request, upstream).await;
-                Ok::<Response<ResponseBody>, Infallible>(response)
-            }
+    pub async fn serve_with_protocol<C, U>(
+        self,
+        client: C,
+        upstream: U,
+        client_h2: bool,
+        upstream_h2: bool,
+    ) -> Result<(), BoxError>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let port = self.protocol.default_port();
+        self.serve_with_pool(
+            client,
+            upstream,
+            client_h2,
+            upstream_h2,
+            port,
+            Route::Direct,
+            None,
+        )
+        .await
+    }
+
+    /// Compatibility entry point that forwards to the session/connection pool.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve_with_pool<C, U>(
+        self,
+        client: C,
+        upstream: U,
+        client_h2: bool,
+        upstream_h2: bool,
+        port: u16,
+        route: Route,
+        dialer: Option<UpstreamDialer>,
+    ) -> Result<(), BoxError>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let session = Session::new(SessionConfig {
+            engine: self.engine,
+            host: self.host,
+            package: self.package,
+            protocol: self.protocol,
+            port,
+            route,
+            dialer,
         });
-        let outcome = hyper::server::conn::http1::Builder::new()
-            .keep_alive(true)
-            .serve_connection(TokioIo::new(client), service)
+        session
+            .serve(client, upstream, client_h2, upstream_h2)
             .await
-            .map_err(|error| -> BoxError { Box::new(error) });
-        driver.abort();
-        outcome
     }
 
-    async fn handle(
-        &self,
-        mut request: Request<Incoming>,
-        upstream: Arc<Mutex<hyper::client::conn::http1::SendRequest<Incoming>>>,
-    ) -> Response<ResponseBody> {
-        let (host, _) = target(&request, &self.host, self.protocol.default_port());
-        inject::strip_accept_encoding(request.headers_mut());
-
-        if local::is_asset_host(&host) {
-            return local::asset_response(&request, self.engine.mitm_state().settings());
-        }
-
-        if let Some(blocked) = self.blocked_by(&host, &request) {
-            return match blocked {
-                Blocked::Request(rule) => {
-                    self.log(&host, "blocked", &rule);
-                    local::no_content_response()
-                }
-                Blocked::Domain(rule) => {
-                    self.log(&host, "blocked", &rule);
-                    local::blocked_response()
-                }
-            };
-        }
-
-        let settings = self.engine.mitm_state().settings();
-        let request = match settings.remove_params().rewrite(request.uri(), &host) {
-            Some(uri) => {
-                let (mut parts, body) = request.into_parts();
-                parts.uri = uri;
-                Request::from_parts(parts, body)
-            }
-            None => request,
-        };
-
-        let request = match normalize_request(request, &host) {
-            Ok(request) => request,
-            Err(_) => return local::bad_gateway("invalid request target"),
-        };
-        let forwarded = match upstream.lock().await.send_request(request).await {
-            Ok(response) => response,
-            Err(error) => {
-                self.log(&host, "error", "upstream_write_failed");
-                return local::bad_gateway(&error.to_string());
-            }
-        };
-        let response = self.rewrite_response(forwarded, &host).await;
-        self.log(&host, "allowed", "");
-        response
+    /// Same as [`Relay::serve_with_pool`], but stops when `cancel` fires.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn serve_with_pool_cancellable<C, U>(
+        self,
+        client: C,
+        upstream: U,
+        client_h2: bool,
+        upstream_h2: bool,
+        port: u16,
+        route: Route,
+        dialer: Option<UpstreamDialer>,
+        cancel: Cancel,
+    ) -> Result<(), BoxError>
+    where
+        C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        U: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let session = Session::new(SessionConfig {
+            engine: self.engine,
+            host: self.host,
+            package: self.package,
+            protocol: self.protocol,
+            port,
+            route,
+            dialer,
+        });
+        session
+            .serve_cancellable(client, upstream, client_h2, upstream_h2, cancel)
+            .await
     }
-
-    fn blocked_by(&self, host: &str, request: &Request<Incoming>) -> Option<Blocked> {
-        let settings = self.engine.mitm_state().settings();
-        let decision =
-            settings.request_decision(self.protocol.scheme(), host, request.uri().path());
-        let domain_host = match decision {
-            Some(decision) if decision.matched => {
-                return decision
-                    .blocked
-                    .then_some(Blocked::Request(decision.pattern));
-            }
-            Some(decision) => decision.domain_host,
-            None => host.to_string(),
-        };
-        domain_blocked(&self.engine, &domain_host, &self.package).map(Blocked::Domain)
-    }
-
-    async fn rewrite_response(
-        &self,
-        upstream: Response<Incoming>,
-        host: &str,
-    ) -> Response<ResponseBody> {
-        let settings = self.engine.mitm_state().settings();
-        if !is_html(&upstream) {
-            return inject::passthrough(upstream);
-        }
-        let cosmetic = !settings.cosmetic_rules_empty();
-        let scriptlet = settings.scriptlet_tag(host);
-        if !cosmetic && scriptlet.is_none() {
-            return inject::passthrough(upstream);
-        }
-        let mut tags = String::new();
-        if cosmetic {
-            tags.push_str(&diting_cosmetic_core::link_tag(
-                host,
-                diting_cosmetic_core::local::ASSET_HOST,
-            ));
-        }
-        if let Some(tag) = scriptlet {
-            tags.push_str(&tag);
-        }
-        inject::inject_html(upstream, &tags).await
-    }
-
-    fn log(&self, authority: &str, outcome: &str, rule: &str) {
-        self.engine.mitm_state().settings().log_http(
-            &self.package,
-            authority,
-            self.protocol.name(),
-            outcome,
-            rule,
-        );
-    }
-}
-
-fn is_html(response: &Response<Incoming>) -> bool {
-    response
-        .headers()
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(inject::is_html)
 }
 
 pub fn domain_blocked(engine: &Engine, host: &str, package: &str) -> Option<String> {
@@ -254,17 +198,18 @@ pub fn target(request: &Request<Incoming>, flow_host: &str, default_port: u16) -
     (flow_host.to_string(), default_port)
 }
 
-pub fn normalize_request(
-    request: Request<Incoming>,
-    host: &str,
-) -> Result<Request<Incoming>, String> {
+pub fn normalize_request<B>(request: Request<B>, host: &str) -> Result<Request<B>, String> {
     let target = match request.uri().path_and_query() {
         Some(path_and_query) => path_and_query.as_str().to_string(),
         None => "/".to_string(),
     };
     let (mut parts, body) = request.into_parts();
     parts.uri = Uri::try_from(&target).map_err(|error| format!("request target: {error}"))?;
-    strip_hop_by_hop(&mut parts.headers);
+    if is_upgrade_request(&parts.headers) {
+        strip_hop_by_hop_for_upgrade(&mut parts.headers);
+    } else {
+        strip_hop_by_hop(&mut parts.headers);
+    }
     if !parts.headers.contains_key(http::header::HOST) {
         if let Ok(value) = http::header::HeaderValue::from_str(host) {
             parts.headers.insert(http::header::HOST, value);
@@ -273,7 +218,39 @@ pub fn normalize_request(
     Ok(Request::from_parts(parts, body))
 }
 
+pub fn is_upgrade_request(headers: &http::HeaderMap) -> bool {
+    headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        && headers.contains_key(http::header::UPGRADE)
+}
+
+fn strip_hop_by_hop_for_upgrade(headers: &mut http::HeaderMap) {
+    let upgrade = headers.get(http::header::UPGRADE).cloned();
+    strip_hop_by_hop(headers);
+    headers.insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("Upgrade"),
+    );
+    if let Some(upgrade) = upgrade {
+        headers.insert(http::header::UPGRADE, upgrade);
+    }
+}
+
 pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
+    let nominated: Vec<http::HeaderName> = headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .filter_map(|name| http::HeaderName::from_bytes(name.trim().as_bytes()).ok())
+        .collect();
+    for name in nominated {
+        headers.remove(name);
+    }
     for name in [
         "connection",
         "proxy-connection",
@@ -282,6 +259,16 @@ pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
         "upgrade",
     ] {
         headers.remove(name);
+    }
+    let keeps_trailers = headers
+        .get_all(http::header::TE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("trailers"));
+    headers.remove(http::header::TE);
+    if keeps_trailers {
+        headers.insert(http::header::TE, http::HeaderValue::from_static("trailers"));
     }
 }
 
@@ -320,6 +307,30 @@ mod tests {
         assert!(headers.get("transfer-encoding").is_none());
         assert!(headers.get("upgrade").is_none());
         assert_eq!(headers.get(http::header::ACCEPT).unwrap(), "text/html");
+    }
+
+    #[test]
+    fn connection_named_headers_are_removed_and_trailers_are_kept() {
+        let mut headers = HeaderMap::new();
+        headers.insert("connection", "keep-alive, x-hop".parse().unwrap());
+        headers.insert("x-hop", "private".parse().unwrap());
+        headers.insert("te", "gzip, trailers".parse().unwrap());
+        strip_hop_by_hop(&mut headers);
+        assert!(headers.get("x-hop").is_none());
+        assert_eq!(headers.get("te").unwrap(), "trailers");
+    }
+
+    #[test]
+    fn upgrade_requests_keep_the_upgrade_tokens() {
+        let mut headers = HeaderMap::new();
+        headers.insert("connection", "keep-alive, Upgrade, x-hop".parse().unwrap());
+        headers.insert("upgrade", "websocket".parse().unwrap());
+        headers.insert("x-hop", "private".parse().unwrap());
+        assert!(is_upgrade_request(&headers));
+        strip_hop_by_hop_for_upgrade(&mut headers);
+        assert_eq!(headers.get("connection").unwrap(), "Upgrade");
+        assert_eq!(headers.get("upgrade").unwrap(), "websocket");
+        assert!(headers.get("x-hop").is_none());
     }
 
     #[test]
