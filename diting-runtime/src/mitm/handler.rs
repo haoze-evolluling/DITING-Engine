@@ -7,9 +7,9 @@ use crate::engine::Engine;
 use crate::mitm::cancel::{wait_cancelled, Cancel};
 use crate::mitm::filter;
 use crate::mitm::http::{Protocol, Relay};
-use crate::mitm::limits::MitmLimits;
+use crate::mitm::limits::{MitmLimits, SessionPermit};
 use crate::mitm::local::{self, LocalMode};
-use crate::mitm::session::{Dialed, UpstreamDialer};
+use crate::mitm::session::{DialError, Dialed, UpstreamDialer};
 use crate::mitm::settings::{ALPN_H2, ALPN_HTTP1};
 use crate::mitm::stream::ClientStream;
 use crate::mitm::{now_ms, Mitm};
@@ -112,31 +112,60 @@ pub async fn handle_tcp_cancellable(
     };
 
     let client_alpn = if protocol.is_https() {
-        match client_alpn_protocols(&peeked, &enabled_alpn) {
-            Some(protocols) => protocols,
-            None => {
-                log_http(
-                    &engine,
-                    &mitm,
-                    &context.app,
-                    "unknown",
-                    protocol.name(),
-                    "passthrough",
-                    "unsupported_alpn",
-                );
-                relay_peeked(
-                    &engine, &events, &counters, key, &context, stream, &cancel, &limits,
-                )
-                .await;
-                return;
-            }
+        let (protocols, rule) = match client_alpn_protocols(&peeked, &enabled_alpn) {
+            ClientAlpn::Supported(protocols) => (protocols, None),
+            ClientAlpn::Unsupported => (Vec::new(), Some("unsupported_alpn")),
+            ClientAlpn::Incomplete => (Vec::new(), Some("incomplete_client_hello")),
+            ClientAlpn::Invalid => (Vec::new(), Some("invalid_client_hello")),
+        };
+        if let Some(rule) = rule {
+            log_http(
+                &engine,
+                &mitm,
+                &context.app,
+                "unknown",
+                protocol.name(),
+                "passthrough",
+                rule,
+            );
+            relay_peeked(
+                &engine, &events, &counters, key, &context, stream, &cancel, &limits,
+            )
+            .await;
+            return;
         }
+        protocols
     } else {
         Vec::new()
     };
 
     let hostname = hostname_for(&sniffed.host, key);
     if hostname.is_empty() {
+        relay_peeked(
+            &engine, &events, &counters, key, &context, stream, &cancel, &limits,
+        )
+        .await;
+        return;
+    }
+
+    let target_port = netstack::socket_addr(key.local).port();
+    let allowed = if protocol.is_https() {
+        mitm.filter()
+            .allows_interception_sniffed_at(&hostname, target_port, now_ms())
+    } else {
+        mitm.filter()
+            .allows_interception_at(&hostname, target_port, now_ms())
+    };
+    if !allowed {
+        log_http(
+            &engine,
+            &mitm,
+            &context.app,
+            &hostname,
+            protocol.name(),
+            "passthrough",
+            "passthrough",
+        );
         relay_peeked(
             &engine, &events, &counters, key, &context, stream, &cancel, &limits,
         )
@@ -205,31 +234,7 @@ pub async fn handle_tcp_cancellable(
         }
     }
 
-    let target_port = netstack::socket_addr(key.local).port();
-    let allowed = if protocol.is_https() {
-        mitm.filter()
-            .allows_interception_sniffed_at(&hostname, target_port, now_ms())
-    } else {
-        mitm.filter()
-            .allows_interception_at(&hostname, target_port, now_ms())
-    };
-    if !allowed {
-        log_http(
-            &engine,
-            &mitm,
-            &context.app,
-            &hostname,
-            protocol.name(),
-            "passthrough",
-            "passthrough",
-        );
-        relay_peeked(
-            &engine, &events, &counters, key, &context, stream, &cancel, &limits,
-        )
-        .await;
-        return;
-    }
-    let Some(_session_permit) = mitm.try_enter_session(limits.max_sessions) else {
+    let Some(session_permit) = mitm.try_enter_session(limits.max_sessions) else {
         log_http(
             &engine,
             &mitm,
@@ -278,6 +283,7 @@ pub async fn handle_tcp_cancellable(
                 },
             );
             if protocol.is_https() {
+                drop(session_permit);
                 relay_peeked(
                     &engine, &events, &counters, key, &context, stream, &cancel, &limits,
                 )
@@ -303,6 +309,7 @@ pub async fn handle_tcp_cancellable(
             route,
             target_port,
             client_alpn,
+            session_permit,
             &cancel,
             &limits,
         )
@@ -342,14 +349,26 @@ pub async fn handle_tcp_cancellable(
     }
 }
 
-fn client_alpn_protocols(client_hello: &[u8], enabled: &[Vec<u8>]) -> Option<Vec<Vec<u8>>> {
+#[derive(Debug, PartialEq, Eq)]
+enum ClientAlpn {
+    Supported(Vec<Vec<u8>>),
+    Unsupported,
+    Incomplete,
+    Invalid,
+}
+
+fn client_alpn_protocols(client_hello: &[u8], enabled: &[Vec<u8>]) -> ClientAlpn {
     match diting_sniffer_core::parse_client_hello(client_hello) {
         diting_sniffer_core::ClientHelloParse::Complete(info) => {
             if info.alpn_protocols.is_empty() {
-                return enabled
+                return if enabled
                     .iter()
                     .any(|protocol| protocol.as_slice() == ALPN_HTTP1)
-                    .then(|| vec![ALPN_HTTP1.to_vec()]);
+                {
+                    ClientAlpn::Supported(vec![ALPN_HTTP1.to_vec()])
+                } else {
+                    ClientAlpn::Unsupported
+                };
             }
             let serviceable = enabled
                 .iter()
@@ -360,9 +379,14 @@ fn client_alpn_protocols(client_hello: &[u8], enabled: &[Vec<u8>]) -> Option<Vec
                 })
                 .cloned()
                 .collect::<Vec<_>>();
-            (!serviceable.is_empty()).then_some(serviceable)
+            if serviceable.is_empty() {
+                ClientAlpn::Unsupported
+            } else {
+                ClientAlpn::Supported(serviceable)
+            }
         }
-        _ => None,
+        diting_sniffer_core::ClientHelloParse::NeedAtLeast(_) => ClientAlpn::Incomplete,
+        diting_sniffer_core::ClientHelloParse::Invalid => ClientAlpn::Invalid,
     }
 }
 
@@ -378,8 +402,9 @@ fn plain_dialer(
         let engine = Arc::clone(&engine);
         let counters = Arc::clone(&counters);
         Box::pin(async move {
-            let stream =
-                dial_upstream(&engine, &counters, key, uid, route, connect_timeout).await?;
+            let stream = dial_upstream(&engine, &counters, key, uid, route, connect_timeout)
+                .await
+                .map_err(DialError::Other)?;
             Ok(Dialed {
                 stream: Box::new(stream),
                 h2: false,
@@ -412,20 +437,21 @@ fn tls_dialer(
             base_alpn.clone()
         };
         Box::pin(async move {
-            let upstream =
-                dial_upstream(&engine, &counters, key, uid, route, connect_timeout).await?;
+            let upstream = dial_upstream(&engine, &counters, key, uid, route, connect_timeout)
+                .await
+                .map_err(DialError::Other)?;
             let facts = tokio::time::timeout(
                 tls_timeout,
                 mitm.upstream()
                     .connect_with_alpn(&hostname, upstream, &alpn),
             )
             .await
-            .map_err(|_| "upstream TLS timeout".to_string())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| DialError::Other("upstream TLS timeout".to_string()))?
+            .map_err(|error| DialError::Other(error.to_string()))?;
             if let Some(reason) =
                 refusal_reason(facts.client_cert_requested, facts.extended_validation)
             {
-                return Err(format!("refused: {reason}"));
+                return Err(DialError::Refused(reason));
             }
             let h2 = facts.negotiated_alpn.as_deref() == Some(ALPN_H2);
             Ok(Dialed {
@@ -450,6 +476,7 @@ async fn intercept_tls(
     route: Route,
     target_port: u16,
     client_alpn: Vec<Vec<u8>>,
+    session_permit: SessionPermit,
     cancel: &Cancel,
     limits: &MitmLimits,
 ) {
@@ -501,6 +528,7 @@ async fn intercept_tls(
                     "upstream_tls",
                 );
             }
+            drop(session_permit);
             relay_peeked(
                 &engine, &events, &counters, key, &context, stream, cancel, limits,
             )
@@ -518,6 +546,7 @@ async fn intercept_tls(
                 "upstream_failed",
                 "upstream_timeout",
             );
+            drop(session_permit);
             relay_peeked(
                 &engine, &events, &counters, key, &context, stream, cancel, limits,
             )
@@ -543,6 +572,7 @@ async fn intercept_tls(
             "handshake_failed",
             reason,
         );
+        drop(session_permit);
         relay_peeked(
             &engine, &events, &counters, key, &context, stream, cancel, limits,
         )
@@ -573,6 +603,7 @@ async fn intercept_tls(
             "upstream_failed",
             "certificate_issue",
         );
+        drop(session_permit);
         relay_peeked(
             &engine, &events, &counters, key, &context, stream, cancel, limits,
         )
@@ -906,22 +937,42 @@ mod tests {
         let enabled = vec![ALPN_H2.to_vec(), ALPN_HTTP1.to_vec()];
         assert_eq!(
             client_alpn_protocols(&hello_with_alpn(&[b"h2"]), &enabled),
-            Some(vec![ALPN_H2.to_vec()])
+            ClientAlpn::Supported(vec![ALPN_H2.to_vec()])
         );
         assert_eq!(
             client_alpn_protocols(&hello_with_alpn(&[b"h2", b"http/1.1"]), &enabled),
-            Some(enabled.clone())
+            ClientAlpn::Supported(enabled.clone())
         );
         assert_eq!(
             client_alpn_protocols(&hello_with_alpn(&[]), &enabled),
-            Some(vec![ALPN_HTTP1.to_vec()])
+            ClientAlpn::Supported(vec![ALPN_HTTP1.to_vec()])
         );
-        assert!(client_alpn_protocols(&hello_with_alpn(&[b"acme/1"]), &enabled).is_none());
+        assert_eq!(
+            client_alpn_protocols(&hello_with_alpn(&[b"acme/1"]), &enabled),
+            ClientAlpn::Unsupported
+        );
         let http1_only = vec![ALPN_HTTP1.to_vec()];
-        assert!(client_alpn_protocols(&hello_with_alpn(&[b"h2"]), &http1_only).is_none());
-        assert!(client_alpn_protocols(&hello_with_alpn(&[]), &http1_only).is_some());
+        assert_eq!(
+            client_alpn_protocols(&hello_with_alpn(&[b"h2"]), &http1_only),
+            ClientAlpn::Unsupported
+        );
+        assert_eq!(
+            client_alpn_protocols(&hello_with_alpn(&[]), &http1_only),
+            ClientAlpn::Supported(vec![ALPN_HTTP1.to_vec()])
+        );
         let h2_only = vec![ALPN_H2.to_vec()];
-        assert!(client_alpn_protocols(&hello_with_alpn(&[]), &h2_only).is_none());
+        assert_eq!(
+            client_alpn_protocols(&hello_with_alpn(&[]), &h2_only),
+            ClientAlpn::Unsupported
+        );
+        assert_eq!(
+            client_alpn_protocols(&[0x16, 3, 1, 0, 10], &enabled),
+            ClientAlpn::Incomplete
+        );
+        assert_eq!(
+            client_alpn_protocols(&[0x16, 3, 1, 0, 4, 0x02, 0, 0, 0], &enabled),
+            ClientAlpn::Invalid
+        );
     }
 
     fn hello_with_alpn(protocols: &[&[u8]]) -> Vec<u8> {

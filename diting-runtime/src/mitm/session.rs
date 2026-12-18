@@ -43,7 +43,13 @@ pub struct Dialed {
     pub h2: bool,
 }
 
-pub type DialFuture = Pin<Box<dyn Future<Output = Result<Dialed, String>> + Send>>;
+#[derive(Debug)]
+pub enum DialError {
+    Refused(&'static str),
+    Other(String),
+}
+
+pub type DialFuture = Pin<Box<dyn Future<Output = Result<Dialed, DialError>> + Send>>;
 pub type UpstreamDialer = Arc<dyn Fn(bool) -> DialFuture + Send + Sync>;
 
 type PoolLock = StdMutex<HashMap<PoolKey, Vec<UpConn>>>;
@@ -408,7 +414,7 @@ impl Session {
         slot.take()
     }
 
-    async fn connection_for(&self, http1: bool) -> Result<(UpConn, bool), String> {
+    async fn connection_for(&self, http1: bool) -> Result<(UpConn, bool), DialError> {
         let guard = self.key_lock(&self.key);
         let _serialized = guard.lock().await;
         if let Some(found) = self.pooled(http1) {
@@ -416,20 +422,26 @@ impl Session {
         }
         if let Some(ready) = self.take_ready(http1) {
             let h2 = ready.h2;
-            let connection = self.start(ready.stream, h2).await?;
+            let connection = self
+                .start(ready.stream, h2)
+                .await
+                .map_err(DialError::Other)?;
             return Ok((self.register(connection), false));
         }
         let dialed = self.dial(http1).await?;
         let h2 = dialed.h2 && !http1;
-        let connection = self.start(dialed.stream, h2).await?;
+        let connection = self
+            .start(dialed.stream, h2)
+            .await
+            .map_err(DialError::Other)?;
         Ok((self.register(connection), false))
     }
 
-    async fn dial(&self, http1: bool) -> Result<Dialed, String> {
+    async fn dial(&self, http1: bool) -> Result<Dialed, DialError> {
         let dialer = self
             .dialer
             .as_ref()
-            .ok_or_else(|| "the session has no upstream dialer".to_string())?;
+            .ok_or_else(|| DialError::Other("the session has no upstream dialer".to_string()))?;
         dialer(http1).await
     }
 
@@ -502,7 +514,7 @@ impl Session {
     async fn handle(&self, mut request: Request<Incoming>) -> Response<ResponseBody> {
         let snapshot = self.settings().snapshot();
         let limits = snapshot.limits.clone();
-        let (host, _) = target(&request, &self.host, self.protocol.default_port());
+        let (host, port) = target(&request, &self.host, self.key.port);
         let head_request = request.method() == http::Method::HEAD;
         let upgrading = is_upgrade_request(request.headers());
         let client_upgrade = upgrading.then(|| hyper::upgrade::on(&mut request));
@@ -546,7 +558,7 @@ impl Session {
             request
         };
         let retryable = is_idempotent(request.method()) && request.body().is_end_stream();
-        let request = match normalize_request(request, &host) {
+        let request = match normalize_request(request, &host, port, self.protocol.default_port()) {
             Ok(request) => request,
             Err(_) => return local::bad_gateway("invalid request target"),
         };
@@ -564,7 +576,11 @@ impl Session {
         let request = Request::from_parts(parts, body);
         let sent = match self.send(request, template, upgrading).await {
             Ok(sent) => sent,
-            Err(error) => {
+            Err(DialError::Refused(reason)) => {
+                self.record_refusal(&snapshot, &host, reason);
+                return self.sanitize(local::blocked_response());
+            }
+            Err(DialError::Other(error)) => {
                 self.log_with(&snapshot, &host, "error", "upstream_write_failed");
                 return self.sanitize(local::bad_gateway(&error));
             }
@@ -612,7 +628,7 @@ impl Session {
         request: Request<RequestBody>,
         template: Option<RequestTemplate>,
         http1: bool,
-    ) -> Result<SendSuccess, String> {
+    ) -> Result<SendSuccess, DialError> {
         let mut pending = Some(request);
         let mut attempt = 0u8;
         loop {
@@ -622,13 +638,13 @@ impl Session {
                 Some(request) => request,
                 None => template
                     .as_ref()
-                    .ok_or_else(|| "upstream connection failed".to_string())?
+                    .ok_or_else(|| DialError::Other("upstream connection failed".to_string()))?
                     .build_empty(),
             };
             let request = if connection.is_h2() {
                 match self.absolute_request(request) {
                     Ok(request) => request,
-                    Err(error) => return Err(error),
+                    Err(error) => return Err(DialError::Other(error)),
                 }
             } else {
                 request
@@ -677,14 +693,14 @@ impl Session {
                             continue;
                         }
                     }
-                    return Err(text);
+                    return Err(DialError::Other(text));
                 }
                 Err(AttemptError::Closed(error)) => {
                     if can_retry && template.is_some() {
                         attempt += 1;
                         continue;
                     }
-                    return Err(describe_error(&error));
+                    return Err(DialError::Other(describe_error(&error)));
                 }
             }
         }
@@ -831,6 +847,18 @@ impl Session {
         if let Some(session) = self.engine.mitm_state().session() {
             session.filter().record_outcome(outcome, rule);
         }
+    }
+
+    fn record_refusal(&self, snapshot: &SettingsSnapshot, host: &str, reason: &str) {
+        if let Some(mitm) = self.engine.mitm_state().session() {
+            mitm.filter().record_rejection_reason(reason);
+            if let Some(report) = mitm.filter().blacklist(host, reason, crate::mitm::now_ms()) {
+                for line in crate::mitm::filter::blacklist_lines(&report) {
+                    self.engine.log_error(&line);
+                }
+            }
+        }
+        self.log_with(snapshot, host, "handshake_failed", reason);
     }
 }
 

@@ -214,10 +214,14 @@ impl MitmState {
         match Mitm::start(cert_dir, trust) {
             Ok((mitm, messages)) => {
                 let pem = mitm.ca_pem();
-                *self
+                let mut slot = self
                     .session
                     .write()
-                    .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(mitm));
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(previous) = slot.take() {
+                    previous.close();
+                }
+                *slot = Some(Arc::new(mitm));
                 (pem, messages)
             }
             Err(error) => (

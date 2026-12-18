@@ -153,9 +153,13 @@ impl MitmSettings {
     /// `{"maxSessions":256,"pressure":"high"}`). Invalid input is rejected
     /// without changing the active snapshot.
     pub fn set_limits_json(&self, payload: &str) -> Result<(), String> {
-        let mut next = self.limits();
-        next.apply_json(payload)?;
-        self.update(|snapshot| snapshot.limits = next);
+        let mut guard = self
+            .snapshot
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut next = guard.as_ref().clone();
+        next.limits.apply_json(payload)?;
+        *guard = Arc::new(next);
         Ok(())
     }
 

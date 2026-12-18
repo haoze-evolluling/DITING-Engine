@@ -198,7 +198,12 @@ pub fn target(request: &Request<Incoming>, flow_host: &str, default_port: u16) -
     (flow_host.to_string(), default_port)
 }
 
-pub fn normalize_request<B>(request: Request<B>, host: &str) -> Result<Request<B>, String> {
+pub fn normalize_request<B>(
+    request: Request<B>,
+    host: &str,
+    port: u16,
+    default_port: u16,
+) -> Result<Request<B>, String> {
     let target = match request.uri().path_and_query() {
         Some(path_and_query) => path_and_query.as_str().to_string(),
         None => "/".to_string(),
@@ -211,7 +216,14 @@ pub fn normalize_request<B>(request: Request<B>, host: &str) -> Result<Request<B
         strip_hop_by_hop(&mut parts.headers);
     }
     if !parts.headers.contains_key(http::header::HOST) {
-        if let Ok(value) = http::header::HeaderValue::from_str(host) {
+        let authority = if port == default_port {
+            host.to_string()
+        } else if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        if let Ok(value) = http::header::HeaderValue::from_str(&authority) {
             parts.headers.insert(http::header::HOST, value);
         }
     }

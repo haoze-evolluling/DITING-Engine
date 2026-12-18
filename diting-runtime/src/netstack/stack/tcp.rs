@@ -210,12 +210,13 @@ impl Netstack {
             if flow.closed {
                 continue;
             }
-            if !flow.dirty && flow.upload.is_none() && !flow.recv_closed {
+            let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
+            let state = socket.state();
+            if !flow.dirty && flow.upload.is_none() && !flow.recv_closed && state == flow.state {
                 continue;
             }
             flow.dirty = false;
-            let socket = sockets.get_mut::<tcp::Socket>(flow.handle);
-            flow.state = socket.state();
+            flow.state = state;
             flow.may_recv = socket.may_recv();
             flow.may_send = socket.may_send();
             flow.recv_closed = matches!(

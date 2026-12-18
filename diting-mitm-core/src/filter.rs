@@ -438,7 +438,7 @@ impl Filter {
             return None;
         }
 
-        let (write_path, entries) = {
+        let write_path = {
             let mut state = self.write();
             let existing_expiry = state.blacklist.get(&host).map(|entry| entry.expires_at_ms);
             if existing_expiry.is_some_and(|expires_at_ms| now_ms < expires_at_ms) {
@@ -459,13 +459,11 @@ impl Filter {
                 },
             );
             state.blacklist_order.insert((expires_at_ms, host.clone()));
-            let path = state.blacklist_path.clone();
-            let entries = path.as_ref().map(|_| snapshot_entries(&state.blacklist));
-            (path, entries)
+            state.blacklist_path.clone()
         };
         bump_reason(&self.stats.blacklist_reasons, normalize_reason_key(reason));
-        let write_error = write_path.zip(entries).and_then(|(path, entries)| {
-            persist_snapshot(self, &path, &entries)
+        let write_error = write_path.and_then(|path| {
+            persist_snapshot(self, &path, now_ms)
                 .err()
                 .map(|error| error.to_string())
         });
@@ -488,7 +486,7 @@ impl Filter {
             state.blacklist_path.clone()
         };
         if let Some(path) = path {
-            let _ = persist_snapshot(self, &path, &[]);
+            let _ = persist_snapshot(self, &path, 0);
         }
     }
 
@@ -576,8 +574,7 @@ impl Filter {
 
         self.write().blacklist_path = Some(PathBuf::from(path));
         if rewrite {
-            let entries = snapshot_entries(&self.read().blacklist);
-            let _ = persist_snapshot(self, Path::new(path), &entries);
+            let _ = persist_snapshot(self, Path::new(path), now_ms);
         }
         loaded
     }
@@ -625,7 +622,7 @@ fn bypass_index_entry(rule: &str) -> Option<String> {
         pattern = rest;
     }
     pattern = pattern.trim_end_matches('^').trim();
-    if pattern.is_empty() || pattern.contains(':') {
+    if pattern.is_empty() || pattern.contains(':') || pattern.contains(',') {
         return None;
     }
     if let Some(suffix) = pattern.strip_prefix("*.") {
@@ -759,9 +756,10 @@ fn parse_go_int(text: &str) -> Option<i64> {
     text.parse::<i64>().ok()
 }
 
-fn snapshot_entries(entries: &HashMap<String, Entry>) -> Vec<(String, i64, String)> {
+fn snapshot_entries(entries: &HashMap<String, Entry>, now_ms: i64) -> Vec<(String, i64, String)> {
     let mut values = entries
         .iter()
+        .filter(|(_, entry)| now_ms < entry.expires_at_ms)
         .map(|(host, entry)| (host.clone(), entry.expires_at_ms, entry.reason.clone()))
         .collect::<Vec<_>>();
     values.sort_by(|left, right| left.1.cmp(&right.1).then_with(|| left.0.cmp(&right.0)));
@@ -769,11 +767,7 @@ fn snapshot_entries(entries: &HashMap<String, Entry>) -> Vec<(String, i64, Strin
     values
 }
 
-fn persist_snapshot(
-    filter: &Filter,
-    path: &Path,
-    _entries: &[(String, i64, String)],
-) -> std::io::Result<()> {
+fn persist_snapshot(filter: &Filter, path: &Path, now_ms: i64) -> std::io::Result<()> {
     let _guard = filter
         .persistence
         .lock()
@@ -783,7 +777,7 @@ fn persist_snapshot(
     // the latest in-memory state prevents that older snapshot overwriting it.
     let entries = {
         let state = filter.read();
-        snapshot_entries(&state.blacklist)
+        snapshot_entries(&state.blacklist, now_ms)
     };
     let mut content = String::new();
     for (host, expires_at_ms, reason) in entries.iter().take(MAX_PERSISTED_LINES) {
