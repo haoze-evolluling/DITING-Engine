@@ -264,6 +264,31 @@ cargo test -p diting-runtime --test mitm_stress -- --nocapture
   - 慢客户端背压排队时取消 flow，handler 立即退出、队列清空、无任务/连接/会话残留；
     16 条空闲/半截 ClientHello 连接按超时释放并回到任务基线。
 
+## DNS-over-TCP 帧解析（2026-12-18）
+
+`diting-runtime/src/tunnel/dnsflow/frames.rs` 将帧解析器从服务循环拆出，生产循环直接借用输入缓冲区中的 DNS 消息切片。
+公开 `take_frame(&mut Vec<u8>) -> Option<Vec<u8>>` 仍返回拥有值。解析器以游标跳过零长度帧、拒绝超过 4096 字节的帧，并在批次结束时只压缩一次已消费前缀；未完整帧保留给后续输入。
+
+独立基准通过 `#[path]` 编译同一 parser 源文件，并与测量前的游标式复制实现逐项比较。基准预先分配输入缓冲区，只在解析区间统计分配；输入帧生成和基准初始化不计入分配数。消息体长度为 64、512、4096 字节，每批 1、16、64 帧；输入按完整批次或每次 1 字节送入。每种配置先预热一次，再运行三次取中位数。
+
+环境：Windows 11；`rustc 1.100.1 (20ddd0171 2026-11-25)`、`cargo 1.100.1`；`--release`。命令：
+
+```sh
+cargo run --release -p diting-runtime --example dns_tcp_frame_bench
+```
+
+完整输入、64 帧批次的中位数（纳秒/帧）：
+
+| 消息体 | 修改前 | 借用解析 | 变化 | 借用解析分配 / 帧 |
+| ---: | ---: | ---: | ---: | ---: |
+| 64 B | 73 | 8 | -89.0% | 0 次 / 0 B |
+| 512 B | 97 | 22 | -77.3% | 0 次 / 0 B |
+| 4096 B | 506 | 214 | -57.7% | 0 次 / 0 B |
+
+三种消息体在全部批次大小和输入分片模式下，借用解析均为 0 次帧级分配；复制参考均为每帧 1 次，分配字节数等于消息体长度。因此 64 帧批次确定性减少 64 次分配。完整输入 64 帧场景未见超过 10% 的解析耗时回退。逐字节输入主要花费在反复接收、追加和解析不完整输入上，运行间波动较大；不据此宣称吞吐改善。
+
+验证：`cargo test -p diting-runtime dnsflow`、`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p diting-runtime`。
+
 最终交付校验：
 
 ```sh
