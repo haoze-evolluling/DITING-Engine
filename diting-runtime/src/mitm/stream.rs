@@ -107,6 +107,16 @@ impl ClientStream {
                 | diting_sniffer_core::ClientHelloParse::Invalid => break,
                 diting_sniffer_core::ClientHelloParse::NeedAtLeast(_) => {}
             }
+            // The tolerant SNI parser reassembles across records and
+            // skips interleaved ChangeCipherSpec records; a hello it has
+            // finished with needs no more bytes even when the strict ALPN
+            // parser above still asks for them.
+            if self.peeked.first() == Some(&0x16)
+                && diting_sniffer_core::parse_tls_server_names_state(&self.peeked).1
+                    != diting_sniffer_core::SniState::NeedMore
+            {
+                break;
+            }
             if self.peeked.len() >= PEEK_SIZE || self.eof {
                 break;
             }

@@ -78,38 +78,77 @@ fn is_sniffable_port(port: u16) -> bool {
 }
 
 async fn peek_client(inbound: &mut mpsc::Receiver<Inbound>, timeout: Duration) -> (Vec<u8>, bool) {
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut peeked = match tokio::time::timeout(timeout, inbound.recv()).await {
         Ok(Some(Inbound::Data(data))) => data,
         Ok(Some(Inbound::Eof)) | Ok(None) => return (Vec::new(), true),
         Err(_) => return (Vec::new(), false),
     };
-    while peeked.len() < HOST_PEEK_SIZE {
-        match inbound.try_recv() {
-            Ok(Inbound::Data(data)) => peeked.extend_from_slice(&data),
-            Ok(Inbound::Eof) => return (peeked, true),
+    let mut eof = false;
+    loop {
+        while peeked.len() < HOST_PEEK_SIZE {
+            match inbound.try_recv() {
+                Ok(Inbound::Data(data)) => peeked.extend_from_slice(&data),
+                Ok(Inbound::Eof) => {
+                    eof = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        // A ClientHello split across segments must be judged as one
+        // hello: waiting for the completing bytes beats judging a
+        // fragment (or none) and letting the real SNI through unjudged.
+        // Other payloads keep the old single-burst behavior.
+        let wait_for_more = !eof
+            && peeked.len() < HOST_PEEK_SIZE
+            && peeked.first() == Some(&0x16)
+            && diting_sniffer_core::parse_tls_server_names_state(&peeked).1
+                == diting_sniffer_core::SniState::NeedMore;
+        if !wait_for_more {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, inbound.recv()).await {
+            Ok(Some(Inbound::Data(data))) => peeked.extend_from_slice(&data),
+            Ok(Some(Inbound::Eof)) | Ok(None) => {
+                eof = true;
+                break;
+            }
             Err(_) => break,
         }
     }
-    (peeked, false)
+    (peeked, eof)
 }
 
-fn sniff_host(bytes: &[u8]) -> Option<String> {
+/// Every normalized hostname candidate for the peeked bytes. Duplicate
+/// server_name entries are illegal, but stacks disagree on which one
+/// they route by, so every candidate is returned for judging.
+fn sniff_hosts(bytes: &[u8]) -> Vec<String> {
     if bytes.is_empty() {
-        return None;
+        return Vec::new();
     }
     let sniffed = diting_sniffer_core::classify(bytes);
-    if sniffed.host.is_empty() {
-        return None;
+    let mut hosts: Vec<String> = Vec::new();
+    for name in &sniffed.candidates {
+        let host = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !host.is_empty() && !hosts.iter().any(|existing| existing == &host) {
+            hosts.push(host);
+        }
     }
-    let host = String::from_utf8_lossy(&sniffed.host)
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if host.is_empty() {
-        None
-    } else {
-        Some(host)
+    if hosts.is_empty() && !sniffed.host.is_empty() {
+        let host = String::from_utf8_lossy(&sniffed.host)
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if !host.is_empty() {
+            hosts.push(host);
+        }
     }
+    hosts
 }
 
 fn log_conn_block(engine: &Engine, key: &TcpKey, uid: i32, host: &str, reason: &str) {
@@ -164,14 +203,15 @@ pub async fn relay_tcp(
                 }
             }
         }
-        if let Some(host) = sniff_host(&peeked) {
-            let app = engine.app_name(uid);
-            if let Some(verdict) = engine.policy().evaluate(&host, &app, 0) {
-                if verdict.blocked {
-                    log_conn_block(&engine, &key, uid, &host, &verdict.reason);
-                    events.push_command(Event::Abort(key));
-                    return;
-                }
+        let app = engine.app_name(uid);
+        for host in sniff_hosts(&peeked) {
+            let Some(verdict) = engine.policy().evaluate(&host, &app, 0) else {
+                continue;
+            };
+            if verdict.blocked {
+                log_conn_block(&engine, &key, uid, &host, &verdict.reason);
+                events.push_command(Event::Abort(key));
+                return;
             }
         }
         if dialed.is_none() {
@@ -468,7 +508,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use super::{is_sniffable_port, sniff_host, write_before_stall};
+    use super::{is_sniffable_port, sniff_hosts, write_before_stall};
 
     struct OneByte;
 
@@ -538,13 +578,13 @@ mod tests {
     #[test]
     fn http_host_is_extracted_and_lowercased() {
         let request = b"GET /ad.js HTTP/1.1\r\nHost: Ads.Example\r\n\r\n";
-        assert_eq!(sniff_host(request).as_deref(), Some("ads.example"));
+        assert_eq!(sniff_hosts(request), vec!["ads.example"]);
     }
 
     #[test]
     fn unknown_and_empty_have_no_host() {
-        assert!(sniff_host(b"").is_none());
-        assert!(sniff_host(b"\x00\x01\x02not-a-handshake").is_none());
+        assert!(sniff_hosts(b"").is_empty());
+        assert!(sniff_hosts(b"\x00\x01\x02not-a-handshake").is_empty());
     }
     #[tokio::test]
     async fn relay_forwards_both_directions_and_preserves_half_close() {

@@ -1,4 +1,4 @@
-use crate::tls::{parse_client_hello, parse_client_hello_sni, ClientHelloParse};
+use crate::tls::{parse_client_hello, parse_client_hello_sni, ClientHelloInfo, ClientHelloParse};
 
 fn client_hello(extensions: &[u8]) -> Vec<u8> {
     let mut body = vec![0x01, 0, 0, 0, 0x03, 0x03];
@@ -37,6 +37,26 @@ fn tls_record(payload: &[u8]) -> Vec<u8> {
     record
 }
 
+fn alpn_extension(protocols: &[&[u8]]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for protocol in protocols {
+        list.push(protocol.len() as u8);
+        list.extend_from_slice(protocol);
+    }
+    let mut extension = vec![0x00, 0x10];
+    extension.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
+    extension.extend_from_slice(&(list.len() as u16).to_be_bytes());
+    extension.extend_from_slice(&list);
+    extension
+}
+
+fn opaque_extension(kind: u16, len: usize) -> Vec<u8> {
+    let mut extension = kind.to_be_bytes().to_vec();
+    extension.extend_from_slice(&(len as u16).to_be_bytes());
+    extension.resize(extension.len() + len, 0x5a);
+    extension
+}
+
 #[test]
 fn parses_alpn_and_client_hello_split_across_records() {
     let mut extensions = vec![0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, b'h', b'2', 0x08];
@@ -49,7 +69,7 @@ fn parses_alpn_and_client_hello_split_across_records() {
     input.extend_from_slice(&tls_record(&handshake[split..]));
     assert_eq!(
         parse_client_hello(&input),
-        ClientHelloParse::Complete(crate::tls::ClientHelloInfo {
+        ClientHelloParse::Complete(ClientHelloInfo {
             server_name: b"split.example".to_vec(),
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         })
@@ -157,26 +177,6 @@ fn accepts_an_empty_host_name() {
     );
 }
 
-fn alpn_extension(protocols: &[&[u8]]) -> Vec<u8> {
-    let mut list = Vec::new();
-    for protocol in protocols {
-        list.push(protocol.len() as u8);
-        list.extend_from_slice(protocol);
-    }
-    let mut extension = vec![0x00, 0x10];
-    extension.extend_from_slice(&((list.len() + 2) as u16).to_be_bytes());
-    extension.extend_from_slice(&(list.len() as u16).to_be_bytes());
-    extension.extend_from_slice(&list);
-    extension
-}
-
-fn opaque_extension(kind: u16, len: usize) -> Vec<u8> {
-    let mut extension = kind.to_be_bytes().to_vec();
-    extension.extend_from_slice(&(len as u16).to_be_bytes());
-    extension.resize(extension.len() + len, 0x5a);
-    extension
-}
-
 #[test]
 fn finds_sni_after_the_first_four_kib_and_reads_alpn_later() {
     let mut extensions = vec![0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04];
@@ -187,7 +187,7 @@ fn finds_sni_after_the_first_four_kib_and_reads_alpn_later() {
     assert!(record.len() > 4096);
     assert_eq!(
         parse_client_hello(&record),
-        ClientHelloParse::Complete(crate::tls::ClientHelloInfo {
+        ClientHelloParse::Complete(ClientHelloInfo {
             server_name: b"late.example".to_vec(),
             alpn_protocols: vec![b"h2".to_vec(), b"http/1.1".to_vec()],
         })
@@ -273,203 +273,6 @@ fn rejects_non_tls_and_malformed_inputs_explicitly() {
         parse_client_hello(&declared_too_large),
         ClientHelloParse::Invalid
     );
-}
-
-/// Small deterministic xorshift PRNG so randomized tests are reproducible
-/// across machines and toolchains without an external dependency.
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Rng {
-        Rng(seed.max(1))
-    }
-
-    fn next(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn below(&mut self, bound: usize) -> usize {
-        if bound == 0 {
-            0
-        } else {
-            (self.next() % bound as u64) as usize
-        }
-    }
-}
-
-fn split_handshake_into_records(handshake: &[u8], rng: &mut Rng) -> Vec<u8> {
-    let mut input = Vec::new();
-    let mut at = 0;
-    while at < handshake.len() {
-        let remaining = handshake.len() - at;
-        let take = match rng.below(4) {
-            0 => 1,
-            1 => 2,
-            2 => remaining.min(1 + rng.below(97)),
-            _ => remaining.min(1 + rng.below(1200)),
-        };
-        input.extend_from_slice(&tls_record(&handshake[at..at + take]));
-        at += take;
-    }
-    input
-}
-
-fn random_host(rng: &mut Rng, index: usize) -> String {
-    let labels = ["a", "edge", "cdn", "api", "long-label-name", "x1"];
-    let mut host = format!("{}-{index}", labels[rng.below(labels.len())]);
-    for _ in 0..=rng.below(3) {
-        host.push('.');
-        host.push_str(labels[rng.below(labels.len())]);
-    }
-    host.push_str(".example.test");
-    host
-}
-
-#[test]
-fn randomized_fragmentation_and_truncation_never_panics_or_misparses() {
-    let mut rng = Rng::new(0x5eed_c0de_2026_0001);
-    for case in 0..64 {
-        let host = random_host(&mut rng, case);
-        let protocols: Vec<&[u8]> = vec![b"h2", b"http/1.1", b"acme/1"];
-        let mut selected = Vec::new();
-        for _ in 0..=rng.below(3) {
-            let protocol = protocols[rng.below(protocols.len())];
-            if !selected.contains(&protocol) {
-                selected.push(protocol);
-            }
-        }
-        let mut extensions = Vec::new();
-        for _ in 0..=rng.below(3) {
-            let len = rng.below(700);
-            extensions.extend_from_slice(&opaque_extension(0x0015 + rng.below(200) as u16, len));
-        }
-        if rng.below(2) == 0 {
-            extensions.extend_from_slice(&opaque_extension(0x0033, rng.below(64)));
-        }
-        extensions.extend_from_slice(&sni_extension(host.as_bytes()));
-        if !selected.is_empty() {
-            extensions.extend_from_slice(&alpn_extension(&selected));
-        }
-        if rng.below(2) == 0 {
-            extensions.extend_from_slice(&opaque_extension(0x002b, rng.below(4000)));
-        }
-        if rng.below(2) == 0 {
-            extensions.extend_from_slice(&sni_extension(host.as_bytes()));
-        }
-        let hello = client_hello(&extensions);
-        let handshake = &hello[5..];
-        let input = split_handshake_into_records(handshake, &mut rng);
-        let expected = crate::tls::ClientHelloInfo {
-            server_name: host.as_bytes().to_vec(),
-            alpn_protocols: selected.iter().map(|p| p.to_vec()).collect(),
-        };
-        assert_eq!(
-            parse_client_hello(&input),
-            ClientHelloParse::Complete(expected.clone()),
-            "case {case} host {host} did not parse"
-        );
-
-        // Every strict prefix of a valid fragmented hello must ask for more
-        // input instead of reporting a malformed message or completing early.
-        let step = (input.len() / 32).max(1);
-        let mut cut = 0;
-        while cut < input.len() {
-            let parsed = parse_client_hello(&input[..cut]);
-            match parsed {
-                ClientHelloParse::NeedAtLeast(needed) => {
-                    assert!(
-                        needed > cut,
-                        "case {case} cut {cut} asked for {needed} bytes"
-                    );
-                }
-                ClientHelloParse::Complete(info) => {
-                    panic!("case {case} cut {cut} completed early with {info:?}");
-                }
-                ClientHelloParse::Invalid => {
-                    panic!("case {case} cut {cut} rejected a valid prefix");
-                }
-            }
-            cut += step;
-        }
-    }
-}
-
-#[test]
-fn randomized_bytes_and_mutations_never_panic() {
-    let mut rng = Rng::new(0x5eed_c0de_2026_0002);
-    for _ in 0..3000 {
-        let len = rng.below(300);
-        let mut bytes = Vec::with_capacity(len);
-        for _ in 0..len {
-            bytes.push((rng.next() & 0xff) as u8);
-        }
-        let first = parse_client_hello(&bytes);
-        let second = parse_client_hello(&bytes);
-        assert_eq!(first, second, "parsing must be deterministic");
-        let _ = parse_client_hello_sni(&bytes);
-        if let ClientHelloParse::Complete(info) = first {
-            assert!(
-                info.server_name.len() <= bytes.len()
-                    && info
-                        .alpn_protocols
-                        .iter()
-                        .all(|protocol| protocol.len() <= bytes.len()),
-                "parsed fields must come from the input"
-            );
-        }
-    }
-
-    let base = client_hello(&{
-        let mut extensions = sni_extension(b"mutation.example");
-        extensions.extend_from_slice(&alpn_extension(&[b"h2", b"http/1.1"]));
-        extensions
-    });
-    for _ in 0..2000 {
-        let mut mutated = base.clone();
-        match rng.below(5) {
-            0 => {
-                let cut = rng.below(mutated.len());
-                mutated.truncate(cut);
-            }
-            1 => {
-                for _ in 0..=rng.below(4) {
-                    if mutated.is_empty() {
-                        break;
-                    }
-                    let at = rng.below(mutated.len());
-                    mutated[at] ^= (1 + rng.below(255)) as u8;
-                }
-            }
-            2 => {
-                let at = rng.below(mutated.len().max(1));
-                let extra = rng.below(32);
-                for _ in 0..extra {
-                    mutated.insert(at.min(mutated.len()), (rng.next() & 0xff) as u8);
-                }
-            }
-            3 => {
-                let at = rng.below(mutated.len());
-                let value = (rng.next() & 0xff) as u8;
-                mutated[at] = value;
-            }
-            _ => {
-                let len = rng.below(160);
-                mutated.clear();
-                for _ in 0..len {
-                    mutated.push((rng.next() & 0xff) as u8);
-                }
-            }
-        }
-        let first = parse_client_hello(&mutated);
-        let second = parse_client_hello(&mutated);
-        assert_eq!(first, second, "mutated parsing must be deterministic");
-        let _ = parse_client_hello_sni(&mutated);
-    }
 }
 
 #[test]

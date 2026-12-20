@@ -148,10 +148,35 @@ pub async fn handle_tcp_cancellable(
         return;
     }
 
+    // A ClientHello may carry several names (duplicate server_name
+    // entries / multiple host_name labels are illegal, but stacks
+    // disagree on which one they route by). Every candidate is judged;
+    // with ECH only outer public names are visible, so those never trip
+    // a block rule (they are shared by many sites).
+    let mut candidate_names: Vec<String> = sniffed
+        .candidates
+        .iter()
+        .map(|name| hostname_for(name.as_bytes(), key))
+        .filter(|name| !name.is_empty())
+        .collect();
+    if candidate_names.is_empty() {
+        candidate_names.push(hostname.clone());
+    }
+    let judge_names: Vec<&String> = if sniffed.ech {
+        candidate_names
+            .iter()
+            .filter(|name| !diting_sniffer_core::is_ech_public_name(name))
+            .collect()
+    } else {
+        candidate_names.iter().collect()
+    };
+
     let target_port = netstack::socket_addr(key.local).port();
     let allowed = if protocol.is_https() {
-        mitm.filter()
-            .allows_interception_sniffed_at(&hostname, target_port, now_ms())
+        candidate_names.iter().all(|name| {
+            mitm.filter()
+                .allows_interception_sniffed_at(name, target_port, now_ms())
+        })
     } else {
         mitm.filter()
             .allows_interception_at(&hostname, target_port, now_ms())
@@ -219,12 +244,18 @@ pub async fn handle_tcp_cancellable(
     }
 
     if protocol.is_https() {
-        if let Some(reason) = blocked_reason(&engine, &hostname, &context.app) {
+        // Judge every name the client advertised, not only the first:
+        // duplicate server_name entries are illegal, but a stack that
+        // routes by the second one must still hit the block rule.
+        let blocked = judge_names.iter().find_map(|name| {
+            blocked_reason(&engine, name, &context.app).map(|reason| (name, reason))
+        });
+        if let Some((name, reason)) = blocked {
             log_http(
                 &engine,
                 &mitm,
                 &context.app,
-                &hostname,
+                name,
                 protocol.name(),
                 "blocked",
                 &reason,
