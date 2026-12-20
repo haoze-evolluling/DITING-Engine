@@ -10,3 +10,4 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 diting-ffi-core = { path = "../diting-ffi-core" }
+diting-name-core = { path = "../diting-name-core" }

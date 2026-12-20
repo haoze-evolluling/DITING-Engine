@@ -297,8 +297,10 @@ fn response_meta_accepts_zero_length_records() {
 }
 
 #[test]
-fn response_meta_reads_chain_targets() {
+fn response_meta_keeps_only_qname_reachable_chain_targets() {
     let answers = [
+        // Owner `www.example.com` is unrelated to the query, so this
+        // record must not block (r61 reachability).
         cname_record("www.example.com.", 300, "WwW.Example.COM."),
         svcb_record("query.example.", TYPE_SVCB, 300, "Svc.Example."),
         svcb_record("query.example.", TYPE_HTTPS, 300, "."),
@@ -315,8 +317,10 @@ fn response_meta_reads_chain_targets() {
     assert_eq!(
         targets,
         vec![
-            ("www.example.com", ChainKind::Cname),
             ("svc.example", ChainKind::Svcb),
+            // TargetName "." means the owner itself, which is the
+            // queried name.
+            ("query.example", ChainKind::Svcb),
             ("alt.example", ChainKind::Svcb),
         ]
     );

@@ -1,0 +1,11 @@
+[package]
+name = "diting-name-core"
+version = "0.1.0"
+edition = "2021"
+description = "Hostname normalization and punycode shared by the DNS and sniffer parsers"
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[dependencies]

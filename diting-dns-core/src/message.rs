@@ -73,6 +73,10 @@ struct Sections {
     rcode: u16,
 }
 
+/// Most questions judged in one query. A larger QDCOUNT is malformed
+/// and the rest are ignored rather than amplifying policy lookups.
+pub const MAX_QUESTIONS: usize = 64;
+
 pub fn query_info(query: &[u8]) -> QueryInfo {
     let Some(sections) = parse_sections(query) else {
         return QueryInfo::invalid();
@@ -86,6 +90,32 @@ pub fn query_info(query: &[u8]) -> QueryInfo {
         qtype: sections.questions[0].qtype,
         valid: true,
     }
+}
+
+/// Every question of a query, lowercased and without the trailing dot,
+/// so each is judged on its own: QDCOUNT=2 could otherwise carry a
+/// blocked name behind a clean first question. Empty for a response or
+/// an unparsable query; at most [`MAX_QUESTIONS`] entries.
+pub fn query_infos(query: &[u8]) -> Vec<QueryInfo> {
+    let Some(sections) = parse_sections(query) else {
+        return Vec::new();
+    };
+    if sections.header.is_response() {
+        return Vec::new();
+    }
+    sections
+        .questions
+        .iter()
+        .take(MAX_QUESTIONS)
+        .map(|question| {
+            let name = question.name.to_ascii_lowercase();
+            QueryInfo {
+                name: name.strip_suffix('.').unwrap_or(&name).to_string(),
+                qtype: question.qtype,
+                valid: true,
+            }
+        })
+        .collect()
 }
 
 pub fn validate(query: &[u8], response: &[u8]) -> Validation {

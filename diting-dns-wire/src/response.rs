@@ -1,13 +1,16 @@
 use crate::bits::{read_record_header, read_u16, read_u32, RECORD_HEADER_LEN};
-use crate::name::{skip_name, unpack_name};
+use crate::chain::{ech_public_names, reachable_targets, AliasTarget};
+use crate::name::{read_name, scan_name_wire, skip_name};
 
 const TYPE_A: u16 = 1;
 const TYPE_CNAME: u16 = 5;
 const TYPE_SOA: u16 = 6;
 const TYPE_AAAA: u16 = 28;
+const TYPE_DNAME: u16 = 39;
 const TYPE_OPT: u16 = 41;
 const TYPE_SVCB: u16 = 64;
 const TYPE_HTTPS: u16 = 65;
+const SVCB_KEY_ECH: u16 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainKind {
@@ -68,9 +71,17 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
     let authority_count = read_u16(wire, 8)? as usize;
     let additional_count = read_u16(wire, 10)? as usize;
 
+    // Cache metadata stays strict: a response whose names this crate
+    // cannot normalize is not cached at all (its wire would still be
+    // served verbatim, so a lenient metadata pass would let cache hits
+    // skip judging records the live path rejects).
     let mut offset = 12usize;
+    let mut qnames: Vec<String> = Vec::new();
     for _ in 0..question_count {
-        let next = skip_name(wire, offset, wire.len())?;
+        let (name, next) = read_name(wire, offset, wire.len())?;
+        if !name.is_empty() {
+            qnames.push(name);
+        }
         if next + 4 > wire.len() {
             return None;
         }
@@ -84,12 +95,16 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
     };
     let mut first_soa: Option<(u32, u32)> = None;
     let mut parsed_answers = 0usize;
+    let mut aliases: Vec<AliasTarget> = Vec::new();
 
     for index in 0..answer_count + authority_count + additional_count {
         if offset == wire.len() {
             break;
         }
-        let header = skip_name(wire, offset, wire.len())?;
+        let (owner, header) = read_name(wire, offset, wire.len())?;
+        if header + RECORD_HEADER_LEN > wire.len() {
+            return None;
+        }
         let record = read_record_header(wire, header)?;
         let rdata = header + RECORD_HEADER_LEN;
         let rdata_end = rdata + record.rd_length;
@@ -122,9 +137,13 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
                 )?);
             }
         }
+        collect_alias_target(wire, &owner, record.rrtype, rdata, rdata_end, &mut aliases);
         offset = rdata_end;
     }
     meta.answer_count = parsed_answers as u16;
+    // Cache hits judge chain targets without re-reading the wire, so
+    // they must carry the same QNAME-reachable set the live path sees.
+    meta.chain_targets = reachable_targets(&qnames, &aliases);
 
     if meta.min_ttl.is_none() {
         if let Some((soa_ttl, minttl)) = first_soa {
@@ -205,29 +224,115 @@ fn parse_answer(
             }
             push_ip(meta, format_ipv6(&wire[rdata..rdata_end]));
         }
-        TYPE_CNAME => {
-            let (name, end) = unpack_name(wire, rdata, rdata_end)?;
+        TYPE_CNAME | TYPE_DNAME => {
+            let (_, end) = read_name(wire, rdata, rdata_end)?;
             if end != rdata_end {
                 return None;
             }
-            push_chain_target(meta, &name, ChainKind::Cname);
         }
         TYPE_SVCB | TYPE_HTTPS => {
             if rd_length < 2 {
                 return None;
             }
-            if rd_length == 2 {
-                return Some(());
+            if rd_length > 2 {
+                let (_, end) = read_name(wire, rdata + 2, rdata_end)?;
+                if end > rdata_end {
+                    return None;
+                }
             }
-            let (name, end) = unpack_name(wire, rdata + 2, rdata_end)?;
-            if end > rdata_end {
-                return None;
-            }
-            push_chain_target(meta, &name, ChainKind::Svcb);
         }
         _ => {}
     }
     Some(())
+}
+
+/// Adds the alias target of one record (if it has one) to `aliases`.
+/// `owner` is a normalized hostname. A malformed target is dropped:
+/// cache metadata must never claim a target the live judge would not
+/// see.
+fn collect_alias_target(
+    wire: &[u8],
+    owner: &str,
+    rrtype: u16,
+    rdata: usize,
+    rdata_end: usize,
+    aliases: &mut Vec<AliasTarget>,
+) {
+    match rrtype {
+        TYPE_CNAME | TYPE_DNAME => {
+            if let Some((name, _)) = read_name(wire, rdata, rdata_end) {
+                if !name.is_empty() {
+                    aliases.push(AliasTarget {
+                        owner: owner.to_string(),
+                        name,
+                        kind: ChainKind::Cname,
+                        dname: rrtype == TYPE_DNAME,
+                    });
+                }
+            }
+        }
+        TYPE_SVCB | TYPE_HTTPS => {
+            if rdata_end < rdata + 3 {
+                return;
+            }
+            let target_at = rdata + 2;
+            let (name, params_at) = match read_name(wire, target_at, rdata_end) {
+                Some((name, next)) if !name.is_empty() => (Some(name), next),
+                Some((_, next)) => (Some(owner.to_string()), next), // "." = owner
+                None => (None, scan_name_wire(wire, target_at).unwrap_or(rdata_end)),
+            };
+            if let Some(name) = name {
+                aliases.push(AliasTarget {
+                    owner: owner.to_string(),
+                    name,
+                    kind: ChainKind::Svcb,
+                    dname: false,
+                });
+            }
+            extract_ech_targets(wire, owner, params_at.min(rdata_end), rdata_end, aliases);
+        }
+        _ => {}
+    }
+}
+
+/// SVCB `ech=` (key 5): pull each ECHConfig public_name. The ECH
+/// payload is opaque here, so `ech_public_names` tolerates drafts
+/// fe01..fe0d, a bad entry and an overrunning last entry. Known
+/// public names are not aliases of one site and are skipped.
+fn extract_ech_targets(
+    wire: &[u8],
+    owner: &str,
+    mut params_at: usize,
+    rdata_end: usize,
+    aliases: &mut Vec<AliasTarget>,
+) {
+    while params_at + 4 <= rdata_end {
+        let Some(key) = read_u16(wire, params_at) else {
+            return;
+        };
+        let Some(length) = read_u16(wire, params_at + 2) else {
+            return;
+        };
+        params_at += 4;
+        let length = usize::from(length);
+        if params_at + length > rdata_end {
+            return;
+        }
+        if key == SVCB_KEY_ECH {
+            for name in ech_public_names(&wire[params_at..params_at + length]) {
+                if diting_name_core::is_ech_public_name(&name) {
+                    continue;
+                }
+                aliases.push(AliasTarget {
+                    owner: owner.to_string(),
+                    name,
+                    kind: ChainKind::Svcb,
+                    dname: false,
+                });
+            }
+        }
+        params_at += length;
+    }
 }
 
 fn parse_soa(
@@ -251,23 +356,6 @@ fn parse_soa(
         20 => Some((ttl, read_u32(wire, offset + 16)?)),
         _ => None,
     }
-}
-
-fn push_chain_target(meta: &mut ResponseMeta, name: &str, kind: ChainKind) {
-    let trimmed = name.trim_matches(is_go_space);
-    let lowered = trimmed.to_ascii_lowercase();
-    let domain = lowered.strip_suffix('.').unwrap_or(&lowered);
-    if domain.is_empty() {
-        return;
-    }
-    meta.chain_targets.push(ChainTarget {
-        domain: domain.to_string(),
-        kind,
-    });
-}
-
-fn is_go_space(character: char) -> bool {
-    matches!(character, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
 }
 
 fn push_ip(meta: &mut ResponseMeta, address: String) {

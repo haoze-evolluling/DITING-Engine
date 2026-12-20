@@ -8,6 +8,9 @@ pub mod rewrite_table;
 
 pub use answer::{inspect, AnswerEntry, Inspection};
 pub use block::{BlockConfig, DynamicBlocks};
-pub use message::{extract, query_info, validate, AddressRecord, Extracted, QueryInfo, Validation};
+pub use message::{
+    extract, query_info, query_infos, validate, AddressRecord, Extracted, QueryInfo, Validation,
+    MAX_QUESTIONS,
+};
 pub use reply::{ReplyPlan, ReplyRecord};
 pub use rewrite_table::RewriteTable;

@@ -27,20 +27,9 @@ pub const MAX_CLIENT_HELLO_SIZE: usize = 64 * 1024;
 
 /// Well-known ECH outer names. They are shared by many sites, so a
 /// block matching one of them must never close the whole ECH site.
-pub const ECH_PUBLIC_NAMES: &[&str] = &["cloudflare-ech.com"];
-
-/// Whether `name` is a known ECH outer name or a subdomain of one.
-/// Case- and trailing-dot-insensitive; suffix impostors such as
-/// `cloudflare-ech.com.evil.com` do not match.
-pub fn is_ech_public_name(name: &str) -> bool {
-    let name = name.trim_end_matches('.');
-    ECH_PUBLIC_NAMES.iter().any(|&public| {
-        name.eq_ignore_ascii_case(public)
-            || (name.len() > public.len()
-                && name.as_bytes()[name.len() - public.len() - 1] == b'.'
-                && name[name.len() - public.len()..].eq_ignore_ascii_case(public))
-    })
-}
+/// The table and matcher live in `diting-name-core` so the DNS `ech=`
+/// path judges with the same list.
+pub use diting_name_core::{is_ech_public_name, ECH_PUBLIC_NAMES};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientHelloInfo {

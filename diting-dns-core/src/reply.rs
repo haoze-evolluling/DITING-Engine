@@ -212,9 +212,19 @@ pub fn render(query_wire: &[u8], plan: &ReplyPlan) -> Option<Vec<u8>> {
         return None;
     }
     let header = parse_header(query_wire)?;
-    let (_, question_end) = parse_question(query_wire, 12, true)?;
     if header.question_count == 0 {
         return None;
+    }
+    // Echo the whole question section verbatim, all QDCOUNT entries:
+    // a multi-question query must get a response whose question
+    // section matches it, or strict stub resolvers discard the reply.
+    let mut question_end = 12usize;
+    for _ in 0..header.question_count {
+        let next = parse_question(query_wire, question_end, true)?.1;
+        if next <= question_end {
+            return None;
+        }
+        question_end = next;
     }
 
     let mut out = Vec::with_capacity(512);
@@ -224,7 +234,7 @@ pub fn render(query_wire: &[u8], plan: &ReplyPlan) -> Option<Vec<u8>> {
     let recursion_available = if plan.recursion_available { 0x0080 } else { 0 };
     let flags = 0x8000 | opcode | recursion_desired | recursion_available | (plan.rcode & 0x000f);
     out.extend_from_slice(&flags.to_be_bytes());
-    out.extend_from_slice(&1u16.to_be_bytes());
+    out.extend_from_slice(&header.question_count.to_be_bytes());
     out.extend_from_slice(&(plan.answers.len() as u16).to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());

@@ -6,7 +6,7 @@ pub mod negative;
 use std::sync::Arc;
 use std::time::Instant;
 
-use diting_dns_core::message::{query_info, TYPE_A, TYPE_AAAA};
+use diting_dns_core::message::{query_infos, TYPE_A, TYPE_AAAA};
 use diting_dns_core::{reply, ReplyPlan};
 use diting_telemetry_core::LogItem;
 
@@ -38,12 +38,28 @@ pub async fn serve_for_client(
     client: &ClientMeta,
 ) -> Option<Vec<u8>> {
     let started = Instant::now();
-    let info = query_info(query);
-    if !info.valid {
-        return None;
-    }
-    let domain = info.name;
+    let infos = query_infos(query);
+    let info = infos.first()?;
+    let domain = info.name.clone();
     let qtype = info.qtype;
+
+    // A multi-question query is judged question by question: a
+    // QDCOUNT=2 query could otherwise hide a blocked name behind a
+    // clean first question and still reach the resolver. The
+    // single-question paths below (local asset, rewrite, DDR) only
+    // apply to the first question, so they are skipped here.
+    if infos.len() > 1 {
+        for info in &infos {
+            if info.name.is_empty() {
+                continue;
+            }
+            if let Some(reply) = blocked_question(
+                engine, query, &info.name, info.qtype, started, app_name, client,
+            ) {
+                return Some(reply);
+            }
+        }
+    }
 
     if domain == LOCAL_ASSET_HOST {
         let plan = reply::local_asset(query)?;
@@ -137,6 +153,54 @@ pub async fn serve_for_client(
     }
 
     forward::forward(engine, query, &domain, qtype, started, app_name, client).await
+}
+
+/// Applies the per-question checks that do not depend on rewrites or
+/// local hosts: a blocked record type and a policy block. Returns the
+/// rendered block reply when one applies.
+#[allow(clippy::too_many_arguments)]
+fn blocked_question(
+    engine: &Arc<Engine>,
+    query: &[u8],
+    name: &str,
+    qtype: u16,
+    started: Instant,
+    app_name: &str,
+    client: &ClientMeta,
+) -> Option<Vec<u8>> {
+    if engine.block_ipv6() && qtype == TYPE_AAAA {
+        let plan = reply::block(query, reply::RESPONSE_NO_DATA)?;
+        engine.note_query(false);
+        engine.log_row(|| {
+            row(name, false, qtype, started, app_name, client)
+                .blocked_by("ipv6_disabled".to_string())
+        });
+        return reply::render(query, &plan);
+    }
+    if engine.records_blocked(qtype) {
+        let plan = reply::block(query, reply::RESPONSE_NO_DATA)?;
+        engine.note_query(true);
+        engine.log_row(|| {
+            row(name, true, qtype, started, app_name, client)
+                .blocked_by("record_type_blocked".to_string())
+        });
+        return reply::render(query, &plan);
+    }
+    if engine.filter_dns() && engine.policy().is_active() && engine.policy().has_rules() {
+        if let Some(verdict) = engine.policy().evaluate(name, app_name, qtype) {
+            if let Some(reason) = crate::pause::effective_block(
+                verdict.blocked,
+                &verdict.reason,
+                engine.block_paused(),
+                engine.allowlist_only(),
+            ) {
+                return block(
+                    engine, query, name, qtype, &reason, started, app_name, client,
+                );
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -456,6 +520,45 @@ mod tests {
             "NODATA carries no answer records"
         );
         assert_eq!(engine.blocked_queries(), 1);
+    }
+
+    fn two_question_query(first: &str, second: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x1234u16.to_be_bytes());
+        out.extend(0x0100u16.to_be_bytes());
+        out.extend(2u16.to_be_bytes());
+        out.extend([0u8; 6]);
+        for name in [first, second] {
+            for label in name.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out.extend_from_slice(&TYPE_A.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_blocked_second_question_is_judged_too() {
+        let engine = Arc::new(Engine::new());
+        engine.set_filter_dns(true);
+        let error =
+            engine.apply_rule_snapshot(r#"{"filterEnabled":true,"globalBlock":["blocked.test"]}"#);
+        assert!(error.is_empty(), "{error}");
+        let query = two_question_query("clean.test", "blocked.test");
+
+        let response = engine
+            .runtime()
+            .block_on(serve_for_app(&engine, &query, "test"))
+            .expect("a blocked question still gets a reply");
+        assert_eq!(engine.blocked_queries(), 1, "the second name is judged");
+        assert_eq!(
+            u16::from_be_bytes([response[4], response[5]]),
+            2,
+            "the reply echoes both questions"
+        );
     }
 
     #[test]

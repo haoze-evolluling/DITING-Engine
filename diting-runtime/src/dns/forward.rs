@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use diting_dns_core::message::{extract, TYPE_AAAA};
+use diting_dns_core::message::{extract, query_infos, TYPE_AAAA};
 use diting_dns_wire::build::ParsedMessage;
-use diting_dns_wire::ChainTarget;
+use diting_dns_wire::{response_chain, ChainTarget};
 
 use super::{block, rcode_text, row, servfail, ClientMeta};
 use crate::engine::Engine;
@@ -18,6 +18,12 @@ pub async fn forward(
     client: &ClientMeta,
 ) -> Option<Vec<u8>> {
     let cache = engine.cache();
+    // Every question is a QNAME for reachability and allow checks; a
+    // QDCOUNT=2 query must not sneak its second name past either.
+    let qnames: Vec<String> = query_infos(query)
+        .into_iter()
+        .map(|info| info.name)
+        .collect();
 
     let dns64_active = qtype == TYPE_AAAA && engine.dns64().is_some();
 
@@ -31,7 +37,9 @@ pub async fn forward(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
                 }
-                if let Some(reason) = blocked_chain(engine, &hit.chain_targets, qtype, app_name) {
+                if let Some(reason) =
+                    blocked_chain(engine, &qnames, &hit.chain_targets, qtype, app_name)
+                {
                     return block(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
@@ -77,7 +85,9 @@ pub async fn forward(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
                 }
-                if let Some(reason) = blocked_chain(engine, &hit.chain_targets, qtype, app_name) {
+                if let Some(reason) =
+                    blocked_chain(engine, &qnames, &hit.chain_targets, qtype, app_name)
+                {
                     return block(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
@@ -171,9 +181,18 @@ pub async fn forward(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
                 }
-                if let Some(reason) =
-                    blocked_chain(engine, &extracted.chain_targets, qtype, app_name)
-                {
+                // Chain targets come from the lenient,
+                // reachability-filtered parser: only records reachable
+                // from a QNAME count, and a malformed record no longer
+                // discards the rest of the answer.
+                let chain = response_chain(&response);
+                if let Some(reason) = blocked_chain(
+                    engine,
+                    &qnames,
+                    chain.as_ref().map_or(&[][..], |chain| &chain.targets),
+                    qtype,
+                    app_name,
+                ) {
                     return block(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
@@ -234,8 +253,14 @@ pub async fn forward(
     }
 }
 
+/// Judges chain targets after the QNAME itself passed. An explicit
+/// allow on the QNAME wins over any target: a name the user allowlisted
+/// that CNAMEs into a blocked domain still resolves, and a non-empty
+/// allowlist-only mode only lets explicitly allowed QNAMEs through.
+/// `__ALLOW__` is the reason `Policy::evaluate` gives for an allow rule.
 fn blocked_chain(
     engine: &Arc<Engine>,
+    qnames: &[String],
     targets: &[ChainTarget],
     qtype: u16,
     app_name: &str,
@@ -244,6 +269,14 @@ fn blocked_chain(
         return None;
     }
     if !engine.policy().is_active() || !engine.policy().has_rules() {
+        return None;
+    }
+    if qnames.iter().any(|qname| {
+        engine
+            .policy()
+            .evaluate(qname, app_name, qtype)
+            .is_some_and(|verdict| verdict.reason == "__ALLOW__")
+    }) {
         return None;
     }
     let plan = diting_response_core::plan_strs(
@@ -331,6 +364,30 @@ mod tests {
             ))
             .finish()
             .expect("wire")
+    }
+
+    #[test]
+    fn an_explicitly_allowed_qname_survives_a_blocked_cname_target() {
+        let engine = Arc::new(Engine::new());
+        engine.set_filter_dns(true);
+        let error = engine.apply_rule_snapshot(
+        r#"{"filterEnabled":true,"globalAllow":["keep.example"],"globalBlock":["tracker.example"]}"#,
+    );
+        assert!(error.is_empty(), "{error}");
+        let targets = [ChainTarget {
+            domain: "tracker.example".to_string(),
+            kind: diting_dns_wire::ChainKind::Cname,
+        }];
+        assert_eq!(
+            blocked_chain(&engine, &["keep.example".to_string()], &targets, 1, "app"),
+            None,
+            "the allow rule on the QNAME wins"
+        );
+        assert_eq!(
+            blocked_chain(&engine, &["other.example".to_string()], &targets, 1, "app").as_deref(),
+            Some("tracker.example"),
+            "a QNAME without an allow rule does not rescue the chain"
+        );
     }
 
     #[test]

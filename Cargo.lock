@@ -347,6 +347,9 @@ dependencies = [
 [[package]]
 name = "diting-dns-wire"
 version = "0.1.0"
+dependencies = [
+ "diting-name-core",
+]
 
 [[package]]
 name = "diting-dns64-core"
@@ -427,6 +430,10 @@ dependencies = [
  "diting-go-compat",
  "diting-payload-core",
 ]
+
+[[package]]
+name = "diting-name-core"
+version = "0.1.0"
 
 [[package]]
 name = "diting-payload-core"
@@ -561,6 +568,7 @@ name = "diting-sniffer-core"
 version = "0.1.0"
 dependencies = [
  "diting-ffi-core",
+ "diting-name-core",
 ]
 
 [[package]]

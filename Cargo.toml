@@ -16,6 +16,7 @@ members = [
     "diting-gate-core",
     "diting-go-compat",
     "diting-mitm-core",
+    "diting-name-core",
     "diting-payload-core",
     "diting-policy-core",
     "diting-proxy-core",

@@ -16,16 +16,25 @@ fn name_wire(name: &str) -> Vec<u8> {
 }
 
 fn query(name: &str, qtype: u16) -> Vec<u8> {
+    two_question_query(name, qtype, None)
+}
+
+fn two_question_query(name: &str, qtype: u16, second: Option<(&str, u16)>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(0x1234u16.to_be_bytes());
     out.extend(0x0100u16.to_be_bytes());
-    out.extend(1u16.to_be_bytes());
+    out.extend(if second.is_some() { 2u16 } else { 1u16 }.to_be_bytes());
     out.extend(0u16.to_be_bytes());
     out.extend(0u16.to_be_bytes());
     out.extend(0u16.to_be_bytes());
     out.extend(name_wire(name));
     out.extend(qtype.to_be_bytes());
     out.extend(1u16.to_be_bytes());
+    if let Some((name, qtype)) = second {
+        out.extend(name_wire(name));
+        out.extend(qtype.to_be_bytes());
+        out.extend(1u16.to_be_bytes());
+    }
     out
 }
 
@@ -234,6 +243,28 @@ fn render_writes_the_client_message() {
         &wire[12..],
         &query_wire[12..],
         "the question is copied verbatim"
+    );
+}
+
+#[test]
+fn render_echoes_every_question_of_a_multi_question_query() {
+    let query_wire = two_question_query(
+        "blocked.example.",
+        TYPE_A,
+        Some(("second.example.", TYPE_AAAA)),
+    );
+    assert_eq!(u16::from_be_bytes([query_wire[4], query_wire[5]]), 2);
+    let plan = block(&query_wire, RESPONSE_NO_DATA).expect("plan");
+    let wire = render(&query_wire, &plan).expect("renders");
+    assert_eq!(
+        u16::from_be_bytes([wire[4], wire[5]]),
+        2,
+        "QDCOUNT matches the query"
+    );
+    assert_eq!(
+        &wire[12..],
+        &query_wire[12..],
+        "both questions are copied verbatim"
     );
 }
 
