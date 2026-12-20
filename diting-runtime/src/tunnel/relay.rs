@@ -135,11 +135,16 @@ fn sniff_hosts(bytes: &[u8]) -> Vec<String> {
     let mut hosts: Vec<String> = Vec::new();
     for name in &sniffed.candidates {
         let host = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        // With ECH only the outer public name is visible; it is shared by
+        // many sites and must not decide a block by itself.
+        if sniffed.ech && diting_sniffer_core::is_ech_public_name(&host) {
+            continue;
+        }
         if !host.is_empty() && !hosts.iter().any(|existing| existing == &host) {
             hosts.push(host);
         }
     }
-    if hosts.is_empty() && !sniffed.host.is_empty() {
+    if hosts.is_empty() && !sniffed.ech && !sniffed.host.is_empty() {
         let host = String::from_utf8_lossy(&sniffed.host)
             .trim()
             .trim_end_matches('.')
