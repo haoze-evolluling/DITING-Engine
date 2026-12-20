@@ -72,7 +72,7 @@ impl<'a> CopyFrames<'a> {
                 self.consumed += 2;
                 continue;
             }
-            if length > 4096 {
+            if length > frames::MAX_FRAME {
                 self.consumed = self.buffer.len();
                 return None;
             }
@@ -103,6 +103,7 @@ fn measure(
     let wire = make_wire(frame_size, frame_count);
     let iterations = if frame_size == 4096 { 20 } else { 300 };
     let mut buffer = Vec::with_capacity(wire.len());
+    let mut skip = 0usize;
     let mut checksum = 0u64;
     ALLOCATIONS.store(0, Ordering::SeqCst);
     ALLOCATED_BYTES.store(0, Ordering::SeqCst);
@@ -113,35 +114,11 @@ fn measure(
         if fragmented {
             for byte in &wire {
                 buffer.push(*byte);
-                if reference {
-                    let mut parser = CopyFrames::new(&mut buffer);
-                    while let Some(frame) = parser.next() {
-                        checksum = checksum.wrapping_add(u64::from(frame[0]));
-                        black_box(frame);
-                    }
-                } else {
-                    let mut parser = frames::Frames::new(&mut buffer);
-                    while let Some(frame) = parser.next() {
-                        checksum = checksum.wrapping_add(u64::from(frame[0]));
-                        black_box(frame);
-                    }
-                }
+                drain(&mut buffer, &mut skip, reference, &mut checksum);
             }
         } else {
             buffer.extend_from_slice(&wire);
-            if reference {
-                let mut parser = CopyFrames::new(&mut buffer);
-                while let Some(frame) = parser.next() {
-                    checksum = checksum.wrapping_add(u64::from(frame[0]));
-                    black_box(frame);
-                }
-            } else {
-                let mut parser = frames::Frames::new(&mut buffer);
-                while let Some(frame) = parser.next() {
-                    checksum = checksum.wrapping_add(u64::from(frame[0]));
-                    black_box(frame);
-                }
-            }
+            drain(&mut buffer, &mut skip, reference, &mut checksum);
         }
         assert!(buffer.is_empty(), "parser left bytes behind");
     }
@@ -154,6 +131,28 @@ fn measure(
         ALLOCATIONS.load(Ordering::SeqCst) / parsed_frames,
         ALLOCATED_BYTES.load(Ordering::SeqCst) / parsed_frames,
     )
+}
+
+fn drain(buffer: &mut Vec<u8>, skip: &mut usize, reference: bool, checksum: &mut u64) {
+    if reference {
+        let mut parser = CopyFrames::new(buffer);
+        while let Some(frame) = parser.next() {
+            *checksum = checksum.wrapping_add(u64::from(frame[0]));
+            black_box(frame);
+        }
+        return;
+    }
+    let mut parser = frames::Frames::new(buffer, skip);
+    loop {
+        while let Some(frame) = parser.next() {
+            *checksum = checksum.wrapping_add(u64::from(frame[0]));
+            black_box(frame);
+        }
+        if !parser.batch_full() {
+            return;
+        }
+        parser.reset_batch();
+    }
 }
 
 fn main() {

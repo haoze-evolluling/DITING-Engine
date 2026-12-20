@@ -2,6 +2,7 @@ mod ffi;
 pub mod http;
 mod name;
 pub mod payload;
+pub mod ports;
 pub mod tls;
 
 pub use http::{
@@ -9,6 +10,7 @@ pub use http::{
     parse_http_host, parse_http_hosts, parse_http_hosts_state, HttpHostState, H2C_PREFACE,
     H2C_PREFACE_MARKER, MAX_HTTP_HEAD,
 };
+pub use ports::{is_sniff_port, PROBE_MAX_BYTES, SNI_PORTS};
 pub use tls::{
     is_ech_public_name, parse_client_hello, parse_client_hello_sni, parse_tls_server_name,
     parse_tls_server_name_state, parse_tls_server_names_state, ClientHelloInfo, ClientHelloParse,

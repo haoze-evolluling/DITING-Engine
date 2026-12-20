@@ -49,6 +49,8 @@ pub async fn serve_tcp(
     context: FlowContext,
 ) {
     let mut buffer: Vec<u8> = Vec::new();
+    // Bytes still owed to an oversized frame whose tail has not arrived.
+    let mut skip = 0usize;
     loop {
         let next = match tokio::time::timeout(DNS_IDLE_TIMEOUT, inbound.recv()).await {
             Err(_) => break,
@@ -58,25 +60,34 @@ pub async fn serve_tcp(
         };
         buffer.extend_from_slice(&next);
 
-        let mut frames = Frames::new(&mut buffer);
-        while let Some(query) = frames.next() {
-            if !engine.allow_connection_rate(
-                BucketKind::Query,
-                context.uid,
-                crate::resolver::now_ns(),
-            ) {
-                events.push_command(Event::CloseWrite(key));
-                return;
+        // A batch yields at most MAX_BATCH_FRAMES; pipelined frames
+        // left in the buffer are served by another pass right away
+        // instead of waiting for input that may never come.
+        let mut frames = Frames::new(&mut buffer, &mut skip);
+        loop {
+            while let Some(query) = frames.next() {
+                if !engine.allow_connection_rate(
+                    BucketKind::Query,
+                    context.uid,
+                    crate::resolver::now_ns(),
+                ) {
+                    events.push_command(Event::CloseWrite(key));
+                    return;
+                }
+                let Some(response) = crate::dns::serve_for_app(&engine, query, &context.app).await
+                else {
+                    continue;
+                };
+                let mut framed = Vec::with_capacity(2 + response.len());
+                framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
+                framed.extend_from_slice(&response);
+                engine.traffic().record(context.uid, 0, framed.len() as i64);
+                events.push_command(Event::Write(key, framed, None));
             }
-            let Some(response) = crate::dns::serve_for_app(&engine, query, &context.app).await
-            else {
-                continue;
-            };
-            let mut framed = Vec::with_capacity(2 + response.len());
-            framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
-            framed.extend_from_slice(&response);
-            engine.traffic().record(context.uid, 0, framed.len() as i64);
-            events.push_command(Event::Write(key, framed, None));
+            if !frames.batch_full() {
+                break;
+            }
+            frames.reset_batch();
         }
     }
     events.push_command(Event::CloseWrite(key));

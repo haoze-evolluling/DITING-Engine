@@ -20,7 +20,10 @@ pub const UDP_IDLE: Duration = Duration::from_secs(30);
 
 pub const UPLOAD_WINDOW: usize = 256 * 1024;
 
-const HOST_PEEK_SIZE: usize = 4 * 1024;
+/// Probe cap for a split ClientHello / HTTP head. At this many bytes
+/// the candidates collected so far are judged instead of waiting for
+/// a hello that may exceed the window (PQ/ECH hellos are multi-KB).
+const HOST_PEEK_SIZE: usize = diting_sniffer_core::PROBE_MAX_BYTES;
 const HOST_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
 
 const UPSTREAM_WRITE_STALL: Duration = Duration::from_secs(20);
@@ -73,8 +76,12 @@ fn release_pending(
     }
 }
 
+/// Port table shared with the sniffer core: TLS and plain-HTTP ports
+/// whose first bytes are judged against the ad blocklist. DoT/DoQ
+/// ports are excluded there because their policy is an endpoint table,
+/// not the blocklist.
 fn is_sniffable_port(port: u16) -> bool {
-    port == 443 || port == 80
+    diting_sniffer_core::is_sniff_port(port)
 }
 
 /// Whether `peek_client` should wait for the completing bytes. A
@@ -580,11 +587,13 @@ mod tests {
     }
 
     #[test]
-    fn only_80_and_443_are_sniffed() {
-        assert!(is_sniffable_port(80));
-        assert!(is_sniffable_port(443));
-        assert!(!is_sniffable_port(53));
-        assert!(!is_sniffable_port(8080));
+    fn tls_and_http_ports_are_sniffed_but_dns_and_dot_are_not() {
+        for port in [80, 443, 8080, 8443, 8888, 9443, 3128] {
+            assert!(is_sniffable_port(port), "port {port}");
+        }
+        for port in [53, 784, 853, 22] {
+            assert!(!is_sniffable_port(port), "port {port}");
+        }
     }
 
     #[test]
