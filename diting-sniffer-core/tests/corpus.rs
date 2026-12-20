@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use diting_sniffer_core::http::{looks_like_http_request, parse_http_host};
+use diting_sniffer_core::http::{
+    looks_http_prefix, looks_like_http_request, parse_http_host, parse_http_hosts_state,
+    HttpHostState,
+};
 use diting_sniffer_core::tls::parse_client_hello_sni;
 
 fn fixtures() -> PathBuf {
@@ -62,5 +65,35 @@ fn http_matches_the_old_sniffer() {
             want_host.as_slice(),
             "{name}: Host differs"
         );
+
+        // The tri-state parser must agree about what is HTTP at all:
+        // a request the legacy shape check accepts and that carries a
+        // host must yield that host as its first candidate.
+        let (candidates, state) = parse_http_hosts_state(&request);
+        // The legacy parser returns raw bytes, so only hostnames it
+        // would accept are compared (e.g. `\xff\xfe` is normalized
+        // away by the tri-state parser and yields no candidate).
+        let legacy_hostname = want_host
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'.' || *byte == b'-');
+        if want_looks && !want_host.is_empty() && legacy_hostname {
+            // The tri-state parser keeps every candidate and waits for
+            // a split header line, so a host it already collected may
+            // come back as NeedMore; the legacy host must still be
+            // among the candidates (`Host : x` adds one the legacy
+            // first-match reader skipped).
+            assert_ne!(state, HttpHostState::None, "{name}: tri-state differs");
+            let legacy = String::from_utf8_lossy(&want_host).to_lowercase();
+            assert!(
+                candidates.iter().any(|name| name == legacy),
+                "{name}: {legacy} missing from {candidates:?}"
+            );
+        }
+        if want_looks {
+            assert!(
+                looks_http_prefix(&request),
+                "{name}: prefix check regressed"
+            );
+        }
     }
 }

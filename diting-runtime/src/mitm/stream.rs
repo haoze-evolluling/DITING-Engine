@@ -138,6 +138,48 @@ impl ClientStream {
         self.peeked.clone()
     }
 
+    /// Extend the peek buffer until the HTTP request headers are
+    /// complete (or the sniff verdict is decided), so a Host header
+    /// arriving in a later segment is judged with the request line.
+    /// Bytes remain available to reads.
+    pub async fn peek_http(&mut self, timeout: Duration) -> Vec<u8> {
+        if self.peeked.is_empty() && !self.eof {
+            // No `peek` ran first: take the opening segment so the
+            // loop has something to judge.
+            match tokio::time::timeout(timeout, self.rx.recv()).await {
+                Ok(Some(Inbound::Data(data))) => self.take_peeked(data),
+                Ok(Some(Inbound::Eof)) | Ok(None) => {
+                    self.eof = true;
+                    return Vec::new();
+                }
+                // A timeout is not end of stream; keep the stream usable.
+                Err(_) => return Vec::new(),
+            }
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if !diting_sniffer_core::classify(&self.peeked).incomplete {
+                break;
+            }
+            if self.peeked.len() >= PEEK_SIZE || self.eof {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.rx.recv()).await {
+                Ok(Some(Inbound::Data(data))) => self.take_peeked(data),
+                Ok(Some(Inbound::Eof)) | Ok(None) => {
+                    self.eof = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        self.peeked.clone()
+    }
+
     fn take_peeked(&mut self, data: Vec<u8>) {
         let room = PEEK_SIZE.saturating_sub(self.peeked.len());
         let take = data.len().min(room);

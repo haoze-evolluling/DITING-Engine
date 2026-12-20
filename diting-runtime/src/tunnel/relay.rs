@@ -77,6 +77,22 @@ fn is_sniffable_port(port: u16) -> bool {
     port == 443 || port == 80
 }
 
+/// Whether `peek_client` should wait for the completing bytes. A
+/// ClientHello or HTTP request split across segments must be judged
+/// as one: waiting beats judging a fragment (or none) and letting the
+/// real name through unjudged. Non-HTTP/TLS payloads never wait.
+fn peek_needs_more(peeked: &[u8], eof: bool) -> bool {
+    if eof || peeked.len() >= HOST_PEEK_SIZE {
+        return false;
+    }
+    // A TLS record header split after its content type has not reached
+    // the three bytes `classify` needs yet; wait for the rest.
+    if peeked.first() == Some(&0x16) && peeked.len() < 3 {
+        return true;
+    }
+    diting_sniffer_core::classify(peeked).incomplete
+}
+
 async fn peek_client(inbound: &mut mpsc::Receiver<Inbound>, timeout: Duration) -> (Vec<u8>, bool) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut peeked = match tokio::time::timeout(timeout, inbound.recv()).await {
@@ -96,16 +112,7 @@ async fn peek_client(inbound: &mut mpsc::Receiver<Inbound>, timeout: Duration) -
                 Err(_) => break,
             }
         }
-        // A ClientHello split across segments must be judged as one
-        // hello: waiting for the completing bytes beats judging a
-        // fragment (or none) and letting the real SNI through unjudged.
-        // Other payloads keep the old single-burst behavior.
-        let wait_for_more = !eof
-            && peeked.len() < HOST_PEEK_SIZE
-            && peeked.first() == Some(&0x16)
-            && diting_sniffer_core::parse_tls_server_names_state(&peeked).1
-                == diting_sniffer_core::SniState::NeedMore;
-        if !wait_for_more {
+        if !peek_needs_more(&peeked, eof) {
             break;
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -513,7 +520,7 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use super::{is_sniffable_port, sniff_hosts, write_before_stall};
+    use super::{is_sniffable_port, peek_needs_more, sniff_hosts, write_before_stall};
 
     struct OneByte;
 
@@ -584,6 +591,32 @@ mod tests {
     fn http_host_is_extracted_and_lowercased() {
         let request = b"GET /ad.js HTTP/1.1\r\nHost: Ads.Example\r\n\r\n";
         assert_eq!(sniff_hosts(request), vec!["ads.example"]);
+    }
+
+    #[test]
+    fn every_http_host_candidate_is_judged() {
+        let absolute =
+            b"GET http://ads.tracker.net/x HTTP/1.1\r\nHost: allowed.example.com\r\n\r\n";
+        assert_eq!(
+            sniff_hosts(absolute),
+            vec!["ads.tracker.net", "allowed.example.com"]
+        );
+        let duplicate = b"GET /x HTTP/1.1\r\nHost: a.example\r\nHost: ads.tracker.net\r\n\r\n";
+        assert_eq!(sniff_hosts(duplicate), vec!["a.example", "ads.tracker.net"]);
+        let connect = b"CONNECT ads.tracker.net:443 HTTP/1.1\r\nHost: a.example\r\n\r\n";
+        assert_eq!(sniff_hosts(connect), vec!["ads.tracker.net", "a.example"]);
+    }
+
+    #[test]
+    fn a_split_http_request_is_waited_for() {
+        // Request line in the first segment, Host in the second.
+        assert!(peek_needs_more(b"GET /ad.js HTTP/1.1\r\nHost: ad", false));
+        assert!(!peek_needs_more(
+            b"GET /ad.js HTTP/1.1\r\nHost: ads.example\r\n\r\n",
+            false
+        ));
+        assert!(!peek_needs_more(b"GET /ad.js HTTP/1.1\r\n", true));
+        assert!(!peek_needs_more(b"\x00\x01\x02", false));
     }
 
     #[test]

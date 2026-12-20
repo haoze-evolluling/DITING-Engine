@@ -28,6 +28,11 @@ impl Candidates {
         self.first.is_empty()
     }
 
+    /// The first candidate, or an empty string when there is none.
+    pub fn first(&self) -> &str {
+        &self.first
+    }
+
     /// All candidates, first one first. An empty `first` is skipped so
     /// `add_all` can fold a candidate set into an empty one.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
@@ -316,9 +321,140 @@ pub(crate) fn clean_sni_name(value: &[u8]) -> Option<String> {
     clean_validated(value)
 }
 
+/// Normalizes a Host/authority value: trims space, strips a leading
+/// `*.`, userinfo, `:port` (not inside `[v6]`), brackets and trailing
+/// dots, lowercases, then validates. Shared by the Host header and the
+/// request-target candidates so both judge identically.
+pub(crate) fn clean_http_host(value0: &[u8]) -> Option<String> {
+    let mut value = trim_space(value0);
+    if value.len() >= 2 && value[0] == b'*' && value[1] == b'.' {
+        value = &value[2..];
+    }
+    // A userinfo-shaped Host ("x@ads.example.com") is invalid, but
+    // stacks that split on '@' route by the part after it.
+    if let Some(at) = value.iter().rposition(|&c| c == b'@') {
+        value = &value[at + 1..];
+    }
+    if let Some(index) = value.iter().rposition(|&c| c == b':') {
+        if index > 0 && !value.contains(&b']') {
+            value = &value[..index];
+        }
+    }
+    while value.first() == Some(&b'[') || value.first() == Some(&b']') {
+        value = &value[1..];
+    }
+    while value.last() == Some(&b'[') || value.last() == Some(&b']') {
+        value = &value[..value.len() - 1];
+    }
+    while value.last() == Some(&b'.') {
+        value = &value[..value.len() - 1];
+    }
+    clean_validated(value)
+}
+
+/// Go `bytes.TrimSpace`: ASCII whitespace plus the UTF-8 encodings of
+/// U+0085 (NEL) and U+00A0 (NBSP) at the edges.
+pub(crate) fn trim_space(mut value: &[u8]) -> &[u8] {
+    loop {
+        match value.first() {
+            Some(b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') => value = &value[1..],
+            Some(0xc2) if value.len() >= 2 && (value[1] == 0x85 || value[1] == 0xa0) => {
+                value = &value[2..]
+            }
+            _ => break,
+        }
+    }
+    loop {
+        match value.last() {
+            Some(b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') => {
+                value = &value[..value.len() - 1]
+            }
+            Some(0x85 | 0xa0) if value.len() >= 2 && value[value.len() - 2] == 0xc2 => {
+                value = &value[..value.len() - 2]
+            }
+            _ => break,
+        }
+    }
+    value
+}
+
+/// UTF-8 case folding compatible with Go `EqualFold` for the name
+/// headers this parser compares: ASCII uppercase folds to lowercase
+/// and U+017F (long s) folds to `s`, so `Hoſt` is still a Host header.
+fn fold_char(c: char) -> char {
+    match c {
+        'A'..='Z' => c.to_ascii_lowercase(),
+        '\u{017F}' => 's',
+        other => other,
+    }
+}
+
+/// Case-insensitive equality, `text` expected lowercase. Go
+/// `equalFoldBytes`; the ASCII path avoids decoding for the common
+/// case.
+pub(crate) fn equal_fold_bytes(bytes: &[u8], text: &str) -> bool {
+    if bytes.len() == text.len()
+        && bytes
+            .iter()
+            .zip(text.bytes())
+            .all(|(&left, right)| left.eq_ignore_ascii_case(&right))
+    {
+        return true;
+    }
+    let Ok(folded) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut left = folded.chars();
+    let mut right = text.chars();
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if fold_char(a) == b => {}
+            _ => return false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn http_host_normalization_strips_decorations() {
+        assert_eq!(
+            clean_http_host(b"  Ads.Example.COM:8080 ").as_deref(),
+            Some("ads.example.com")
+        );
+        assert_eq!(
+            clean_http_host(b"*.ads.example.com.").as_deref(),
+            Some("ads.example.com")
+        );
+        assert_eq!(
+            clean_http_host(b"x@ads.example.com").as_deref(),
+            Some("ads.example.com")
+        );
+        assert_eq!(clean_http_host(b"::1"), None);
+        assert_eq!(clean_http_host(b"[]"), None);
+        assert_eq!(clean_http_host(b"a..b"), None);
+        assert_eq!(clean_http_host(b""), None);
+    }
+
+    #[test]
+    fn trim_space_matches_go() {
+        assert_eq!(trim_space(b"  value \t\r\n"), b"value");
+        assert_eq!(
+            trim_space("\u{00a0}value\u{00a0}".as_bytes()),
+            b"value",
+            "NEL/NBSP edges are trimmed like Go"
+        );
+        assert_eq!(
+            trim_space("\u{2028}value".as_bytes()),
+            "\u{2028}value".as_bytes(),
+            "only the edge set Go trims is removed"
+        );
+        assert_eq!(trim_space(&[0xff, b' ', 0xff]), &[0xff, b' ', 0xff]);
+        assert_eq!(trim_space(&[b' ', 0xff, b' ']), &[0xff]);
+    }
 
     #[test]
     fn sni_normalization_strips_decorations() {
