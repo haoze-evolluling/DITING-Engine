@@ -4,6 +4,7 @@ use diting_proxy_core::socks5;
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::outbound::handshake;
+use crate::outbound::Target;
 use crate::outbound::DIAL_TIMEOUT;
 use crate::protect::ProtectorHandle;
 use crate::resolver::dial;
@@ -35,7 +36,7 @@ impl UdpTransport {
     }
 
     pub async fn socks5(
-        target: SocketAddr,
+        target: Target,
         proxy_address: String,
         username: String,
         password: String,
@@ -65,7 +66,7 @@ impl UdpTransport {
         Ok(Self::Socks5(Socks5Udp {
             socket,
             _control: control,
-            target: target.to_string(),
+            target: target.address_text(),
         }))
     }
 

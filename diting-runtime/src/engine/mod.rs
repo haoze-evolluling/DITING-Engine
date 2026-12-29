@@ -23,6 +23,7 @@ use crate::cache::DnsCache;
 use crate::config::DnsConfig;
 use crate::connection_limit::ConnectionLimiter;
 use crate::dns::LogRow;
+use crate::domain_map::DomainMap;
 use crate::logs::{BootstrapSink, Logs};
 use crate::outbound::{Outbound, StatusDispatcher, StatusSink};
 use crate::policy::{Policy, Rewrites};
@@ -70,6 +71,7 @@ pub struct Engine {
     started_at_ms: i64,
     runtime: EngineRuntime,
     cache: DnsCache,
+    domains: DomainMap,
     policy: Policy,
     rewrites: Rewrites,
     dynamic_blocks: DynamicBlocks,
@@ -141,6 +143,7 @@ impl Engine {
             started_at_ms: now_ms(),
             runtime: EngineRuntime::new(),
             cache: DnsCache::new(),
+            domains: DomainMap::new(),
             policy: Policy::default(),
             rewrites: Rewrites::default(),
             dynamic_blocks: DynamicBlocks::new(),
@@ -210,6 +213,10 @@ impl Engine {
 
     pub fn cache(&self) -> &DnsCache {
         &self.cache
+    }
+
+    pub fn domains(&self) -> &DomainMap {
+        &self.domains
     }
 
     pub fn policy(&self) -> &Policy {

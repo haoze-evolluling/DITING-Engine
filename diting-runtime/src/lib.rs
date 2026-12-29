@@ -7,6 +7,7 @@ pub mod attribution;
 pub mod buffer_pool;
 pub mod cache;
 pub mod dns;
+pub mod domain_map;
 pub mod engine;
 pub mod mitm;
 pub mod netstack;

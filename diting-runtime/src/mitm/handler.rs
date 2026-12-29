@@ -14,7 +14,7 @@ use crate::mitm::settings::{ALPN_H2, ALPN_HTTP1};
 use crate::mitm::stream::ClientStream;
 use crate::mitm::{now_ms, Mitm};
 use crate::netstack::{self, TcpKey};
-use crate::outbound::Route;
+use crate::outbound::{Route, Target};
 use crate::tunnel::dnsflow::Inbound;
 use crate::tunnel::gate::FlowContext;
 use crate::tunnel::queue::{Event, Events};
@@ -305,6 +305,7 @@ pub async fn handle_tcp_cancellable(
             key,
             context.uid,
             route,
+            Some(&hostname),
             limits.upstream_connect_timeout(),
         ) => upstream,
     };
@@ -363,6 +364,7 @@ pub async fn handle_tcp_cancellable(
             key,
             context.uid,
             route,
+            hostname.clone(),
             limits.upstream_connect_timeout(),
         );
         Relay::new(
@@ -438,15 +440,25 @@ fn plain_dialer(
     key: TcpKey,
     uid: i32,
     route: Route,
+    hostname: String,
     connect_timeout: std::time::Duration,
 ) -> UpstreamDialer {
     Arc::new(move |_force_h1| {
         let engine = Arc::clone(&engine);
         let counters = Arc::clone(&counters);
+        let hostname = hostname.clone();
         Box::pin(async move {
-            let stream = dial_upstream(&engine, &counters, key, uid, route, connect_timeout)
-                .await
-                .map_err(DialError::Other)?;
+            let stream = dial_upstream(
+                &engine,
+                &counters,
+                key,
+                uid,
+                route,
+                Some(&hostname),
+                connect_timeout,
+            )
+            .await
+            .map_err(DialError::Other)?;
             Ok(Dialed {
                 stream: Box::new(stream),
                 h2: false,
@@ -479,9 +491,17 @@ fn tls_dialer(
             base_alpn.clone()
         };
         Box::pin(async move {
-            let upstream = dial_upstream(&engine, &counters, key, uid, route, connect_timeout)
-                .await
-                .map_err(DialError::Other)?;
+            let upstream = dial_upstream(
+                &engine,
+                &counters,
+                key,
+                uid,
+                route,
+                Some(&hostname),
+                connect_timeout,
+            )
+            .await
+            .map_err(DialError::Other)?;
             let facts = tokio::time::timeout(
                 tls_timeout,
                 mitm.upstream()
@@ -813,11 +833,25 @@ async fn dial_upstream(
     key: TcpKey,
     _uid: i32,
     route: Route,
+    hostname: Option<&str>,
     connect_timeout: std::time::Duration,
 ) -> Result<TcpStream, String> {
     let target = netstack::socket_addr(key.local);
+    let dial_target = if route == Route::Proxy {
+        hostname
+            .and_then(|host| Target::domain(host, target.port()))
+            .or_else(|| {
+                engine
+                    .domains()
+                    .lookup(target.ip())
+                    .and_then(|host| Target::domain(&host, target.port()))
+            })
+            .unwrap_or(Target::Ip(target))
+    } else {
+        Target::Ip(target)
+    };
     let outbound = engine.outbound();
-    match tokio::time::timeout(connect_timeout, outbound.dial_tcp(route, target)).await {
+    match tokio::time::timeout(connect_timeout, outbound.dial_tcp(route, dial_target)).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(error)) => {
             counters
@@ -862,6 +896,7 @@ async fn relay_peeked(
             key,
             context.uid,
             route,
+            None,
             limits.upstream_connect_timeout(),
         ) => upstream,
     };

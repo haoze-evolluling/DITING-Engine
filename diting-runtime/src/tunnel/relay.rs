@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +9,7 @@ use tokio::sync::{mpsc, watch, Semaphore};
 use crate::buffer_pool::BufferPool;
 use crate::engine::{now_ms, Engine};
 use crate::netstack::{self, TcpKey};
-use crate::outbound::{Outbound, Route};
+use crate::outbound::{Outbound, Route, Target};
 use crate::tunnel::dnsflow::Inbound;
 use crate::tunnel::queue::{Event, Events};
 use crate::tunnel::stats::TunnelCounters;
@@ -170,6 +171,31 @@ fn sniff_hosts(bytes: &[u8]) -> Vec<String> {
     hosts
 }
 
+fn proxy_target(engine: &Engine, address: SocketAddr, host: Option<&str>) -> Target {
+    host.and_then(|host| Target::domain(host, address.port()))
+        .or_else(|| {
+            engine
+                .domains()
+                .lookup(address.ip())
+                .and_then(|host| Target::domain(&host, address.port()))
+        })
+        .unwrap_or(Target::Ip(address))
+}
+
+fn policy_blocks(engine: &Engine, key: &TcpKey, uid: i32, hosts: &[String]) -> bool {
+    let app = engine.app_name(uid);
+    for host in hosts {
+        let Some(verdict) = engine.policy().evaluate(host, &app, 0) else {
+            continue;
+        };
+        if verdict.blocked {
+            log_conn_block(engine, key, uid, host, &verdict.reason);
+            return true;
+        }
+    }
+    false
+}
+
 fn log_conn_block(engine: &Engine, key: &TcpKey, uid: i32, host: &str, reason: &str) {
     let dest = netstack::socket_addr(key.local);
     engine.logs().push(LogItem {
@@ -200,46 +226,59 @@ pub async fn relay_tcp(
     upload: Option<Arc<Semaphore>>,
     cancel: watch::Receiver<bool>,
 ) {
-    let sniffable = is_sniffable_port(key.local.port) && engine.policy().filtering_active();
     let target = netstack::socket_addr(key.local);
     let outbound = engine.outbound();
     let route = outbound.route_for(uid);
+    let filtering = engine.policy().filtering_active();
+    let sniffable = is_sniffable_port(key.local.port) && (filtering || route == Route::Proxy);
     let mut peeked = Vec::new();
     let mut saw_eof = false;
     let mut dialed: Option<Result<TcpStream, String>> = None;
+    let mut sniffed_host = None;
     if sniffable {
-        let mut dial = Box::pin(outbound.dial_tcp(route, target));
-        let mut peek = Box::pin(peek_client(&mut inbound, HOST_PEEK_TIMEOUT));
-        loop {
-            tokio::select! {
-                (bytes, eof) = peek.as_mut() => {
-                    peeked = bytes;
-                    saw_eof = eof;
-                    break;
-                }
-                result = dial.as_mut(), if dialed.is_none() => {
-                    dialed = Some(result);
-                }
-            }
-        }
-        let app = engine.app_name(uid);
-        for host in sniff_hosts(&peeked) {
-            let Some(verdict) = engine.policy().evaluate(&host, &app, 0) else {
-                continue;
-            };
-            if verdict.blocked {
-                log_conn_block(&engine, &key, uid, &host, &verdict.reason);
+        if route == Route::Proxy {
+            let (bytes, eof) = peek_client(&mut inbound, HOST_PEEK_TIMEOUT).await;
+            peeked = bytes;
+            saw_eof = eof;
+            let hosts = sniff_hosts(&peeked);
+            if filtering && policy_blocks(&engine, &key, uid, &hosts) {
                 events.push_command(Event::Abort(key));
                 return;
             }
-        }
-        if dialed.is_none() {
-            dialed = Some(dial.await);
+            sniffed_host = hosts.into_iter().next();
+        } else {
+            let mut dial = Box::pin(outbound.dial_tcp(route, target));
+            let mut peek = Box::pin(peek_client(&mut inbound, HOST_PEEK_TIMEOUT));
+            loop {
+                tokio::select! {
+                    (bytes, eof) = peek.as_mut() => {
+                        peeked = bytes;
+                        saw_eof = eof;
+                        break;
+                    }
+                    result = dial.as_mut(), if dialed.is_none() => {
+                        dialed = Some(result);
+                    }
+                }
+            }
+            let hosts = sniff_hosts(&peeked);
+            if filtering && policy_blocks(&engine, &key, uid, &hosts) {
+                events.push_command(Event::Abort(key));
+                return;
+            }
+            if dialed.is_none() {
+                dialed = Some(dial.await);
+            }
         }
     }
+    let dial_target = if route == Route::Proxy {
+        proxy_target(&engine, target, sniffed_host.as_deref())
+    } else {
+        Target::Ip(target)
+    };
     let stream = match dialed {
         Some(result) => result,
-        None => outbound.dial_tcp(route, target).await,
+        None => outbound.dial_tcp(route, dial_target).await,
     };
     let stream = match stream {
         Ok(stream) => stream,
@@ -468,7 +507,12 @@ pub async fn relay_udp(
         events.push_command(Event::UdpExpire { key, generation });
         return;
     }
-    let transport = match outbound.dial_udp(route, target).await {
+    let dial_target = if route == Route::Proxy && key.local.port != 53 {
+        proxy_target(&engine, target, None)
+    } else {
+        Target::Ip(target)
+    };
+    let transport = match outbound.dial_udp(route, dial_target).await {
         Ok(transport) => transport,
         Err(error) => {
             counters

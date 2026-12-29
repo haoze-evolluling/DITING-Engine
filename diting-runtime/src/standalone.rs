@@ -266,6 +266,7 @@ fn spawn_udp(
                         )
                         .await
                         {
+                            crate::dns::remember_answers(&engine, &query, &response);
                             let _ = replies.send((response, peer)).await;
                         }
                     });
@@ -341,6 +342,7 @@ async fn serve_tcp_connection(
         else {
             continue;
         };
+        crate::dns::remember_answers(&engine, &query, &response);
         stream
             .write_all(&(response.len() as u16).to_be_bytes())
             .await?;

@@ -31,6 +31,7 @@ pub async fn serve_udp(
     else {
         return;
     };
+    crate::dns::remember_answers(&engine, &datagram.payload, &response);
     engine
         .traffic()
         .record(context.uid, 0, response.len() as i64);
@@ -78,6 +79,7 @@ pub async fn serve_tcp(
                 else {
                     continue;
                 };
+                crate::dns::remember_answers(&engine, query, &response);
                 let mut framed = Vec::with_capacity(2 + response.len());
                 framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
                 framed.extend_from_slice(&response);

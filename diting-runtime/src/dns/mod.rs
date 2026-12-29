@@ -23,6 +23,33 @@ pub struct ClientMeta {
     pub protocol: String,
 }
 
+pub fn remember_answers(engine: &Engine, query: &[u8], response: &[u8]) {
+    let Some(info) = query_infos(query).into_iter().next() else {
+        return;
+    };
+    if info.name.is_empty() {
+        return;
+    }
+    let Some(extracted) = diting_dns_core::message::extract(response) else {
+        return;
+    };
+    if extracted.rcode != 0 {
+        return;
+    }
+    for record in extracted.addresses {
+        let ip = match record.address.as_slice() {
+            [a, b, c, d] => std::net::Ipv4Addr::new(*a, *b, *c, *d).into(),
+            bytes if bytes.len() == 16 => {
+                let mut octets = [0u8; 16];
+                octets.copy_from_slice(bytes);
+                std::net::Ipv6Addr::from(octets).into()
+            }
+            _ => continue,
+        };
+        engine.domains().remember(ip, &info.name, record.ttl);
+    }
+}
+
 pub async fn serve(engine: &Arc<Engine>, query: &[u8], client: &ClientMeta) -> Option<Vec<u8>> {
     serve_for_client(engine, query, APP_NAME, client).await
 }

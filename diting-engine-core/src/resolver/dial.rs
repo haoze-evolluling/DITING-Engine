@@ -11,7 +11,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::{sleep, timeout};
 
 use crate::outbound::udp::UdpTransport;
-use crate::outbound::{Outbound, Route};
+use crate::outbound::{Outbound, Route, Target};
 use crate::protect::ProtectorHandle;
 use crate::resolver::bootstrap::Bootstrap;
 
@@ -111,8 +111,26 @@ impl Dialer {
     }
 
     pub async fn connect_tcp(&self, host: &str, port: &str) -> Result<TcpStream, String> {
-        let addresses = self.addresses(host, port).await?;
         let route = self.resolver_route();
+        if let Some(outbound) = &route {
+            if let Ok(port) = port.parse::<u16>() {
+                if let Some(target) = Target::domain(host, port) {
+                    let mut last_error = String::new();
+                    for round in 0..=TRANSIENT_RETRIES {
+                        match outbound.dial_tcp(Route::Proxy, target.clone()).await {
+                            Ok(stream) => return Ok(stream),
+                            Err(error) => last_error = error,
+                        }
+                        if round == TRANSIENT_RETRIES || !transient_network_error(&last_error) {
+                            break;
+                        }
+                        sleep(TRANSIENT_DELAY * (1 << round)).await;
+                    }
+                    return Err(last_error);
+                }
+            }
+        }
+        let addresses = self.addresses(host, port).await?;
         let mut last_error = String::new();
         for round in 0..=TRANSIENT_RETRIES {
             for &address in &addresses {

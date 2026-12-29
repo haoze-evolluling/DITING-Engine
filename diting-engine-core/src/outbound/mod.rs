@@ -20,6 +20,51 @@ pub enum Route {
     Proxy,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Ip(SocketAddr),
+    Domain { host: String, port: u16 },
+}
+
+impl Target {
+    pub fn domain(host: &str, port: u16) -> Option<Self> {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() || host.len() > 253 || port == 0 {
+            return None;
+        }
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return None;
+        }
+        let valid = host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        });
+        valid.then(|| Self::Domain { host, port })
+    }
+
+    pub fn address_text(&self) -> String {
+        match self {
+            Self::Ip(address) => address.to_string(),
+            Self::Domain { host, port } => format!("{host}:{port}"),
+        }
+    }
+}
+
+impl From<SocketAddr> for Target {
+    fn from(address: SocketAddr) -> Self {
+        Self::Ip(address)
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.address_text())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Config {
     enabled: bool,
@@ -202,9 +247,17 @@ impl Outbound {
         self.inner.status.report(state, message);
     }
 
-    pub async fn dial_tcp(&self, route: Route, target: SocketAddr) -> Result<TcpStream, String> {
+    pub async fn dial_tcp(
+        &self,
+        route: Route,
+        target: impl Into<Target>,
+    ) -> Result<TcpStream, String> {
+        let target = target.into();
         if route == Route::Direct || !self.inner.config.enabled {
-            return dial::connect_protected(target, &self.inner.protector, DIAL_TIMEOUT)
+            let Target::Ip(address) = target else {
+                return Err(format!("direct dial requires an IP address: {target}"));
+            };
+            return dial::connect_protected(address, &self.inner.protector, DIAL_TIMEOUT)
                 .await
                 .map_err(|error| format!("dial {target}: {error}"));
         }
@@ -222,7 +275,7 @@ impl Outbound {
                 self.report("error", &message);
                 message
             })?;
-        let text = target.to_string();
+        let text = target.address_text();
         let result = match self.inner.config.protocol() {
             "socks5" => tokio::time::timeout(
                 DIAL_TIMEOUT,
@@ -262,10 +315,14 @@ impl Outbound {
     pub async fn dial_udp(
         &self,
         route: Route,
-        target: SocketAddr,
+        target: impl Into<Target>,
     ) -> Result<udp::UdpTransport, String> {
+        let target = target.into();
         if route == Route::Direct || !self.inner.config.enabled {
-            return udp::UdpTransport::direct(target, &self.inner.protector).await;
+            let Target::Ip(address) = target else {
+                return Err(format!("direct dial requires an IP address: {target}"));
+            };
+            return udp::UdpTransport::direct(address, &self.inner.protector).await;
         }
         if !self.inner.config.supports_udp() {
             return Err("outbound proxy does not support UDP".to_string());
@@ -380,6 +437,31 @@ mod tests {
             Config::parse(r#"{"enabled":true,"protocol":"socks5","host":"127.0.0.1","port":1080}"#)
                 .expect("v4 loopback");
         assert_eq!(v4.proxy_address(), "127.0.0.1:1080");
+    }
+
+    #[test]
+    fn a_domain_target_is_normalized_and_rejects_ip_literals() {
+        let target = Target::domain("Example.COM.", 443).expect("domain");
+        assert_eq!(target.address_text(), "example.com:443");
+        assert_eq!(target.to_string(), "example.com:443");
+        assert_eq!(Target::domain("1.2.3.4", 443), None);
+        assert_eq!(Target::domain("", 443), None);
+        assert_eq!(Target::domain("bad host", 443), None);
+        assert_eq!(Target::domain("a..b", 443), None);
+    }
+
+    #[tokio::test]
+    async fn a_direct_domain_dial_is_refused() {
+        let outbound = Outbound::direct(ProtectorHandle::new());
+        let target = Target::domain("example.com", 443).expect("domain");
+        let error = outbound
+            .dial_tcp(Route::Direct, target)
+            .await
+            .expect_err("refused");
+        assert!(
+            error.contains("direct dial requires an IP address"),
+            "{error}"
+        );
     }
 
     #[test]
