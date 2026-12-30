@@ -6,7 +6,7 @@ use crate::build::types::{
     TYPE_A, TYPE_AAAA, TYPE_CAA, TYPE_CNAME, TYPE_HINFO, TYPE_HTTPS, TYPE_MX, TYPE_NAPTR, TYPE_NS,
     TYPE_PTR, TYPE_SOA, TYPE_SRV, TYPE_SVCB, TYPE_TXT,
 };
-use crate::name::unpack_name;
+use crate::name::{unpack_name, unpack_name_uncompressed};
 
 pub fn parse_rdata(wire: &[u8], start: usize, rdlength: usize, rtype: u16) -> Option<RData> {
     let end = start.checked_add(rdlength)?;
@@ -95,7 +95,10 @@ pub fn parse_rdata(wire: &[u8], start: usize, rdlength: usize, rtype: u16) -> Op
             }
             let tag_length = usize::from(bytes[1]);
             let tag_end = 2usize.checked_add(tag_length)?;
-            if tag_end > bytes.len() {
+            if tag_length == 0
+                || tag_end > bytes.len()
+                || !bytes[2..tag_end].iter().all(u8::is_ascii_alphanumeric)
+            {
                 return None;
             }
             RData::Caa {
@@ -127,11 +130,11 @@ pub fn parse_rdata(wire: &[u8], start: usize, rdlength: usize, rtype: u16) -> Op
             }
         }
         TYPE_SVCB | TYPE_HTTPS => {
-            if start.checked_add(2)? > end {
+            if bytes.len() < 3 {
                 return None;
             }
             let priority = read_u16(wire, start)?;
-            let (target, offset) = unpack_name(wire, start + 2, end)?;
+            let (target, offset) = unpack_name_uncompressed(wire, start + 2, end)?;
             let params = decode_svc_params(&wire[offset..end])?;
             let data = SvcbRData {
                 priority,
@@ -151,11 +154,16 @@ pub fn parse_rdata(wire: &[u8], start: usize, rdlength: usize, rtype: u16) -> Op
 pub fn decode_svc_params(bytes: &[u8]) -> Option<Vec<SvcParam>> {
     let mut params = Vec::new();
     let mut offset = 0usize;
+    let mut previous_key: Option<u16> = None;
     while offset < bytes.len() {
         if offset.checked_add(4)? > bytes.len() {
             return None;
         }
         let key = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
+        if previous_key.is_some_and(|previous| key <= previous) {
+            return None;
+        }
+        previous_key = Some(key);
         let length = usize::from(u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]));
         let start = offset + 4;
         let end = start.checked_add(length)?;

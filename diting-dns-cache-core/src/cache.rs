@@ -324,7 +324,7 @@ impl Cache {
         qclass: u16,
         response: &[u8],
     ) -> bool {
-        if response.len() < 12 || key.is_empty() {
+        if response.len() < 12 || key.is_empty() || !response_matches_key(key, response) {
             return false;
         }
         let config = self.config();
@@ -343,10 +343,8 @@ impl Cache {
             if !config.negative_ttl_enabled {
                 return false;
             }
-            (
-                true,
-                config.negative_ttl(meta.min_ttl.unwrap_or(0), meta.min_ttl.is_some()),
-            )
+            let ttl = meta.negative_ttl.or(meta.min_ttl);
+            (true, config.negative_ttl(ttl.unwrap_or(0), ttl.is_some()))
         } else if meta.rcode == RCODE_SUCCESS && meta.answer_count > 0 {
             (false, config.effective_ttl(meta.min_ttl.unwrap_or(0)))
         } else {
@@ -356,7 +354,11 @@ impl Cache {
             return false;
         }
 
-        let ttl_offsets = if meta.answer_count == 0 {
+        let ttl_offsets = if is_negative {
+            let mut offsets = meta.answer_ttl_offsets;
+            offsets.extend(meta.authority_ttl_offsets);
+            offsets
+        } else if meta.answer_count == 0 {
             meta.authority_ttl_offsets
         } else {
             meta.answer_ttl_offsets
@@ -527,6 +529,14 @@ impl Cache {
 impl Drop for Cache {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn response_matches_key(key: &[u8], response: &[u8]) -> bool {
+    let mut buffer = [0u8; wire::MAX_KEY_LEN];
+    match wire::write_question_key(response, &mut buffer) {
+        Some(parts) => &buffer[..parts.key_len] == key,
+        None => false,
     }
 }
 

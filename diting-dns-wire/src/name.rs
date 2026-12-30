@@ -89,8 +89,25 @@ pub fn read_name(wire: &[u8], start: usize, limit: usize) -> Option<(String, usi
 }
 
 pub fn unpack_name(wire: &[u8], start: usize, limit: usize) -> Option<(String, usize)> {
+    unpack_name_with(wire, start, limit, true)
+}
+
+pub(crate) fn unpack_name_uncompressed(
+    wire: &[u8],
+    start: usize,
+    limit: usize,
+) -> Option<(String, usize)> {
+    unpack_name_with(wire, start, limit, false)
+}
+
+fn unpack_name_with(
+    wire: &[u8],
+    start: usize,
+    limit: usize,
+    allow_pointers: bool,
+) -> Option<(String, usize)> {
     let mut text = String::new();
-    let consumed = walk_name_labels(wire, start, limit, |label| {
+    let consumed = walk_name_labels(wire, start, limit, allow_pointers, |label| {
         for &byte in label {
             push_escaped(&mut text, byte);
         }
@@ -103,7 +120,7 @@ pub fn unpack_name(wire: &[u8], start: usize, limit: usize) -> Option<(String, u
 }
 
 pub fn skip_name(wire: &[u8], start: usize, limit: usize) -> Option<usize> {
-    walk_name_labels(wire, start, limit, |_| {})
+    walk_name_labels(wire, start, limit, true, |_| {})
 }
 
 /// Skips a name by its wire structure only (labels and one pointer),
@@ -138,6 +155,7 @@ fn walk_name_labels(
     wire: &[u8],
     start: usize,
     limit: usize,
+    allow_pointers: bool,
     mut on_label: impl FnMut(&[u8]),
 ) -> Option<usize> {
     let limit = limit.min(wire.len());
@@ -171,7 +189,7 @@ fn walk_name_labels(
                 offset += byte;
             }
             0xc0 => {
-                if offset >= limit {
+                if !allow_pointers || offset >= limit {
                     return None;
                 }
                 let low = wire[offset] as usize;

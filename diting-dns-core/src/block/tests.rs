@@ -103,6 +103,24 @@ fn entries_are_capped() {
 }
 
 #[test]
+fn zero_threshold_entries_are_still_capped() {
+    let blocks = DynamicBlocks::new();
+    let config = config(0);
+    for index in 0..(MAX_ENTRIES + 10) {
+        let domain = format!("zero{index}.example");
+        assert_eq!(
+            blocks.response_for(&domain, &config, 0, 0),
+            RESPONSE_NX_DOMAIN
+        );
+    }
+    assert_eq!(
+        blocks.len(),
+        MAX_ENTRIES,
+        "escalating requests must not grow the table without bound"
+    );
+}
+
+#[test]
 fn a_clock_rewind_inside_the_window_still_counts() {
     let blocks = DynamicBlocks::new();
     let config = config(2);

@@ -3,7 +3,9 @@ use std::time::{Duration, Instant};
 
 use crate::wire::ChainTarget;
 
-use super::{now_wall_ms, read_guard, shard_index, write_guard, Cache, Entry};
+use super::{
+    now_wall_ms, read_guard, response_matches_key, shard_index, write_guard, Cache, Entry,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistEntry {
@@ -70,6 +72,18 @@ impl Cache {
         let mut restored = 0usize;
         for entry in entries {
             if entry.key.is_empty() || entry.wire.len() < 12 || entry.stale_until_ms <= now_ms {
+                continue;
+            }
+            let Some(meta) = crate::wire::parse_response(&entry.wire) else {
+                continue;
+            };
+            if meta.truncated
+                || !response_matches_key(&entry.key, &entry.wire)
+                || entry.ttl_offsets.iter().any(|offset| {
+                    !meta.answer_ttl_offsets.contains(offset)
+                        && !meta.authority_ttl_offsets.contains(offset)
+                })
+            {
                 continue;
             }
             let expires_at = now

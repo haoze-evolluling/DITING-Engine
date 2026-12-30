@@ -58,6 +58,18 @@ pub async fn forward(
                         client,
                     );
                 }
+                let Some(response) = strip_ipv6_hints(engine, qtype, hit.wire) else {
+                    return servfail(
+                        engine,
+                        query,
+                        domain,
+                        qtype,
+                        started,
+                        "DNS answer parse failed",
+                        app_name,
+                        client,
+                    );
+                };
                 engine.note_query(false);
                 engine.log_row(|| {
                     row(domain, false, qtype, started, app_name, client)
@@ -66,15 +78,12 @@ pub async fn forward(
                         .cache_hit("HIT")
                         .upstream("cache")
                         .rcode(rcode_text(
-                            diting_dns_core::message::extract(&hit.wire)
+                            diting_dns_core::message::extract(&response)
                                 .map(|extracted| extracted.rcode)
                                 .unwrap_or(0),
                         ))
                 });
-                return Some(with_client_id(
-                    strip_ipv6_hints(engine, qtype, hit.wire),
-                    query,
-                ));
+                return Some(with_client_id(response, query));
             }
 
             if cache.stale_fallback_enabled() {
@@ -106,6 +115,18 @@ pub async fn forward(
                         client,
                     );
                 }
+                let Some(response) = strip_ipv6_hints(engine, qtype, hit.wire) else {
+                    return servfail(
+                        engine,
+                        query,
+                        domain,
+                        qtype,
+                        started,
+                        "DNS answer parse failed",
+                        app_name,
+                        client,
+                    );
+                };
                 engine.note_query(false);
                 engine.log_row(|| {
                     row(domain, false, qtype, started, app_name, client)
@@ -114,7 +135,7 @@ pub async fn forward(
                         .cache_hit("STALE")
                         .upstream("cache")
                         .rcode(rcode_text(
-                            diting_dns_core::message::extract(&hit.wire)
+                            diting_dns_core::message::extract(&response)
                                 .map(|extracted| extracted.rcode)
                                 .unwrap_or(0),
                         ))
@@ -127,10 +148,7 @@ pub async fn forward(
                         refresh(shared, query).await;
                     });
                 }
-                return Some(with_client_id(
-                    strip_ipv6_hints(engine, qtype, hit.wire),
-                    query,
-                ));
+                return Some(with_client_id(response, query));
             }
         }
     }
@@ -162,6 +180,18 @@ pub async fn forward(
                         client,
                     )
                 }
+            };
+            let Some(response) = strip_ipv6_hints(engine, qtype, response) else {
+                return servfail(
+                    engine,
+                    query,
+                    domain,
+                    qtype,
+                    started,
+                    "DNS answer parse failed",
+                    app_name,
+                    client,
+                );
             };
 
             if extracted.blocked {
@@ -236,10 +266,7 @@ pub async fn forward(
                 });
             }
 
-            Some(with_client_id(
-                strip_ipv6_hints(engine, qtype, response),
-                query,
-            ))
+            Some(with_client_id(response, query))
         }
         Err(error) => {
             engine.log_error(&format!("DNS resolve failed standalone {domain}: {error}"));
@@ -297,20 +324,18 @@ fn blocked_chain(
     None
 }
 
-fn strip_ipv6_hints(engine: &Engine, qtype: u16, response: Vec<u8>) -> Vec<u8> {
+fn strip_ipv6_hints(engine: &Engine, qtype: u16, response: Vec<u8>) -> Option<Vec<u8>> {
     const TYPE_HTTPS: u16 = 65;
     const TYPE_SVCB: u16 = 64;
     const TYPE_ANY: u16 = 255;
     if !engine.block_ipv6() || !matches!(qtype, TYPE_HTTPS | TYPE_SVCB | TYPE_ANY) {
-        return response;
+        return Some(response);
     }
-    let Some(mut message) = ParsedMessage::parse(&response) else {
-        return response;
-    };
+    let mut message = ParsedMessage::parse(&response)?;
     if !message.strip_ipv6_hints() {
-        return response;
+        return Some(response);
     }
-    message.to_wire().unwrap_or(response)
+    message.to_wire()
 }
 
 fn with_client_id(mut response: Vec<u8>, query: &[u8]) -> Vec<u8> {
@@ -436,15 +461,34 @@ mod tests {
         let engine = Engine::new();
         let response = https_response();
 
-        let untouched = strip_ipv6_hints(&engine, TYPE_HTTPS, response.clone());
+        let untouched = strip_ipv6_hints(&engine, TYPE_HTTPS, response.clone()).expect("untouched");
         assert_eq!(untouched, response);
 
         engine.set_block_ipv6(true);
-        let stripped = strip_ipv6_hints(&engine, TYPE_HTTPS, response);
+        let stripped = strip_ipv6_hints(&engine, TYPE_HTTPS, response).expect("stripped");
         let parsed = ParsedMessage::parse(&stripped).expect("parse");
         let RData::Https(svcb) = &parsed.answers[0].rdata else {
             panic!("expected HTTPS");
         };
         assert!(svcb.params.is_empty());
+    }
+
+    #[test]
+    fn malformed_https_response_fails_when_ipv6_must_be_stripped() {
+        let mut response = https_response();
+        response.truncate(response.len() - 1);
+
+        let engine = Engine::new();
+        assert_eq!(
+            strip_ipv6_hints(&engine, TYPE_HTTPS, response.clone()),
+            Some(response.clone()),
+            "without ipv6 blocking the response is passed through"
+        );
+
+        engine.set_block_ipv6(true);
+        assert!(
+            strip_ipv6_hints(&engine, TYPE_HTTPS, response).is_none(),
+            "a response that cannot be parsed must not leak ipv6hint"
+        );
     }
 }

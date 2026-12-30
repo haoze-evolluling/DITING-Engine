@@ -257,3 +257,57 @@ fn extract_reads_the_edns_extended_rcode() {
     assert_eq!(extract(&wire).expect("valid").rcode, 16);
     assert_eq!(validate(&query("example.com.", TYPE_A), &wire).rcode, 16);
 }
+
+#[test]
+fn truncated_questions_are_rejected() {
+    let mut truncated_query = header(0x1234, 0x0100, 1, 0, 0, 0);
+    truncated_query.extend_from_slice(&question("example.com.", TYPE_A)[..14]);
+    assert!(!query_info(&truncated_query).valid);
+    assert!(query_infos(&truncated_query).is_empty());
+    assert_eq!(
+        validate(&truncated_query, &a_answer("example.com.", [1, 2, 3, 4])).status,
+        status::INVALID_QUERY
+    );
+
+    let mut truncated_response = header(0x1234, 0x8180, 1, 0, 0, 0);
+    truncated_response.extend_from_slice(&question("example.com.", TYPE_A)[..14]);
+    assert!(extract(&truncated_response).is_none());
+    assert_eq!(
+        validate(&query("example.com.", TYPE_A), &truncated_response).status,
+        status::INVALID_RESPONSE
+    );
+}
+
+#[test]
+fn trailing_bytes_after_the_declared_sections_are_rejected() {
+    let mut trailing_query = query("example.com.", TYPE_A);
+    trailing_query.extend_from_slice(&[0xde, 0xad]);
+    assert!(!query_info(&trailing_query).valid);
+    assert!(query_infos(&trailing_query).is_empty());
+    assert_eq!(
+        validate(&trailing_query, &a_answer("example.com.", [1, 2, 3, 4])).status,
+        status::INVALID_QUERY
+    );
+
+    let mut trailing_response = a_answer("example.com.", [1, 2, 3, 4]);
+    trailing_response.extend_from_slice(&[0xbe, 0xef]);
+    assert_eq!(
+        validate(&query("example.com.", TYPE_A), &trailing_response).status,
+        status::INVALID_RESPONSE
+    );
+    assert!(extract(&trailing_response).is_none());
+}
+
+#[test]
+fn svcb_records_shorter_than_three_bytes_are_rejected() {
+    let mut wire = header(0x1234, 0x8180, 1, 1, 0, 0);
+    wire.extend_from_slice(&question("example.com.", TYPE_HTTPS));
+    wire.extend_from_slice(&record("example.com.", TYPE_HTTPS, 60, &1u16.to_be_bytes()));
+    assert!(extract(&wire).is_none());
+
+    let mut wire = header(0x1234, 0x8180, 1, 1, 0, 0);
+    wire.extend_from_slice(&question("example.com.", TYPE_HTTPS));
+    wire.extend_from_slice(&record("example.com.", TYPE_HTTPS, 60, &[0, 1, 0]));
+    let extracted = extract(&wire).expect("priority and root target");
+    assert!(extracted.chain_targets.is_empty());
+}

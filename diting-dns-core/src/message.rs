@@ -183,7 +183,7 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
         return Some(extracted);
     }
     for _ in 0..header.question_count {
-        let (question, next) = parse_question(response, offset, false)?;
+        let (question, next) = parse_question(response, offset, true)?;
         offset = next;
         if extracted.question_name.is_empty() {
             extracted.question_name = question.name;
@@ -267,20 +267,21 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
                 push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Cname);
             }
             TYPE_SVCB | TYPE_HTTPS => {
-                if record.rd_length < 2 {
+                if record.rd_length < 3 {
                     return None;
                 }
-                if record.rd_length > 2 {
-                    let (name, consumed) = unpack_name(response, rdata + 2, end)?;
-                    if consumed > end {
-                        return None;
-                    }
-                    push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Svcb);
+                let (name, consumed) = unpack_name(response, rdata + 2, end)?;
+                if consumed > end {
+                    return None;
                 }
+                push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Svcb);
             }
             _ => {}
         }
         offset = end;
+    }
+    if offset != response.len() {
+        return None;
     }
 
     if let Some(extended) = ext_rcode {
@@ -341,7 +342,7 @@ fn parse_sections(wire: &[u8]) -> Option<Sections> {
         return Some(sections);
     }
     for _ in 0..header.question_count {
-        let (question, next) = parse_question(wire, offset, false)?;
+        let (question, next) = parse_question(wire, offset, true)?;
         if next == offset {
             return None;
         }
@@ -367,6 +368,9 @@ fn parse_sections(wire: &[u8]) -> Option<Sections> {
             ext_rcode = Some((record.ttl >> 24) as u16);
         }
         offset = end;
+    }
+    if offset != wire.len() {
+        return None;
     }
     if let Some(extended) = ext_rcode {
         sections.rcode |= extended << 4;

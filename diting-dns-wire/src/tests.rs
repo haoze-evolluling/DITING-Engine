@@ -280,13 +280,12 @@ fn response_meta_accepts_zero_length_records() {
         record("query.example.", TYPE_A, 300, &[]),
         record("query.example.", TYPE_AAAA, 300, &[]),
         record("query.example.", TYPE_CNAME, 300, &[]),
-        record("query.example.", TYPE_SVCB, 300, &1u16.to_be_bytes()),
     ];
     let wire = response(0x8180, &answers, &[], &[]);
     let meta = parse_response(&wire).expect("zero-length records are valid");
-    assert_eq!(meta.answer_count, 4);
+    assert_eq!(meta.answer_count, 3);
     assert_eq!(meta.min_ttl, Some(300));
-    assert_eq!(meta.answer_ttl_offsets.len(), 4);
+    assert_eq!(meta.answer_ttl_offsets.len(), 3);
     assert!(meta.ips.is_empty());
     assert!(meta.chain_targets.is_empty());
 
@@ -294,6 +293,41 @@ fn response_meta_accepts_zero_length_records() {
     let meta = parse_response(&wire).expect("empty SOA is valid");
     assert_eq!(meta.min_ttl, Some(30));
     assert_eq!(ttl_values(&wire, &meta.authority_ttl_offsets), vec![30]);
+}
+
+#[test]
+fn response_meta_rejects_svcb_records_shorter_than_three_bytes() {
+    let answers = [record(
+        "query.example.",
+        TYPE_SVCB,
+        300,
+        &1u16.to_be_bytes(),
+    )];
+    assert!(parse_response(&response(0x8180, &answers, &[], &[])).is_none());
+
+    let answers = [record("query.example.", TYPE_HTTPS, 300, &[0, 1, 0])];
+    let meta = parse_response(&response(0x8180, &answers, &[], &[])).expect("root target");
+    assert_eq!(
+        meta.chain_targets,
+        vec![ChainTarget {
+            domain: "query.example".to_string(),
+            kind: ChainKind::Svcb,
+        }]
+    );
+}
+
+#[test]
+fn response_meta_uses_the_soa_ttl_for_negative_answers_with_cnames() {
+    let answers = [cname_record("query.example.", 300, "missing.example.")];
+    let authority = [soa_record("example.", 60, 20)];
+    let wire = response(0x8183, &answers, &authority, &[]);
+    let meta = parse_response(&wire).expect("valid negative response");
+    assert_eq!(meta.rcode, 3);
+    assert_eq!(meta.answer_count, 1);
+    assert_eq!(meta.min_ttl, Some(300));
+    assert_eq!(meta.negative_ttl, Some(20));
+    assert_eq!(ttl_values(&wire, &meta.answer_ttl_offsets), vec![300]);
+    assert_eq!(ttl_values(&wire, &meta.authority_ttl_offsets), vec![60]);
 }
 
 #[test]

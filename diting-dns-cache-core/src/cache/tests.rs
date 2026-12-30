@@ -36,7 +36,7 @@ fn query(name: &str, qtype: u16) -> Vec<u8> {
     out
 }
 
-fn answer(name: &str, ttl: u32, rcode: u8, ips: &[[u8; 4]]) -> Vec<u8> {
+fn answer_for(name: &str, qtype: u16, ttl: u32, rcode: u8, ips: &[[u8; 4]]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(0x2222u16.to_be_bytes());
     out.extend((0x8180u16 | u16::from(rcode)).to_be_bytes());
@@ -45,7 +45,7 @@ fn answer(name: &str, ttl: u32, rcode: u8, ips: &[[u8; 4]]) -> Vec<u8> {
     out.extend(0u16.to_be_bytes());
     out.extend(0u16.to_be_bytes());
     out.extend(name_wire(name));
-    out.extend(TYPE_A.to_be_bytes());
+    out.extend(qtype.to_be_bytes());
     out.extend(CLASS_IN.to_be_bytes());
     for ip in ips {
         out.extend(name_wire(name));
@@ -56,6 +56,10 @@ fn answer(name: &str, ttl: u32, rcode: u8, ips: &[[u8; 4]]) -> Vec<u8> {
         out.extend_from_slice(ip);
     }
     out
+}
+
+fn answer(name: &str, ttl: u32, rcode: u8, ips: &[[u8; 4]]) -> Vec<u8> {
+    answer_for(name, TYPE_A, ttl, rcode, ips)
 }
 
 fn config() -> Config {
@@ -166,7 +170,7 @@ fn negative_answers_are_cached_and_flagged() {
     assert_eq!(cache.stats().negative_hits, 1);
 
     let request = query("nodata.example.", TYPE_AAAA);
-    let response = answer("nodata.example.", 10, 0, &[]);
+    let response = answer_for("nodata.example.", TYPE_AAAA, 10, 0, &[]);
     assert!(cache.put(&request, &response));
     let hit = cache.get(&request, true).expect("hit");
     assert!(hit.is_negative);
@@ -571,8 +575,122 @@ fn keyed_put_preserves_validation_and_borrows_the_domain() {
     ] {
         assert!(!cache.put_keyed(invalid, &response));
     }
-    assert!(cache.put_keyed(key, &response));
+    assert!(
+        !cache.put_keyed(key, &response),
+        "the response question must match the key"
+    );
+
+    let key = b"keyed.example:28:65535";
+    let mut matching = Vec::new();
+    matching.extend(0x2222u16.to_be_bytes());
+    matching.extend(0x8180u16.to_be_bytes());
+    matching.extend(1u16.to_be_bytes());
+    matching.extend(1u16.to_be_bytes());
+    matching.extend(0u16.to_be_bytes());
+    matching.extend(0u16.to_be_bytes());
+    matching.extend(name_wire("keyed.example."));
+    matching.extend(TYPE_AAAA.to_be_bytes());
+    matching.extend(65535u16.to_be_bytes());
+    matching.extend(name_wire("keyed.example."));
+    matching.extend(TYPE_AAAA.to_be_bytes());
+    matching.extend(65535u16.to_be_bytes());
+    matching.extend(60u32.to_be_bytes());
+    matching.extend(16u16.to_be_bytes());
+    matching.extend([0u8; 16]);
+    assert!(cache.put_keyed(key, &matching));
+    let (domain, _, _) = parse_key_parts(key).unwrap();
     assert_eq!(cache.snapshot(1)[0].query_name, domain);
+    cache.close();
+}
+
+#[test]
+fn import_rejects_entries_whose_wire_does_not_match_the_key() {
+    let cache = Cache::new(config());
+    assert!(store(&cache, "imported.example.", 300, &[[192, 0, 2, 1]]));
+    let exported = cache.export();
+    cache.clear();
+
+    let mut wrong_wire = exported.clone();
+    wrong_wire[0].wire = answer("other.example.", 300, 0, &[[192, 0, 2, 1]]);
+    assert_eq!(cache.import(wrong_wire), 0);
+
+    let mut wrong_key = exported.clone();
+    wrong_key[0].key = b"other.example:1:1".to_vec();
+    assert_eq!(cache.import(wrong_key), 0);
+
+    let mut wrong_offsets = exported.clone();
+    wrong_offsets[0].ttl_offsets = vec![0];
+    assert_eq!(cache.import(wrong_offsets), 0);
+
+    assert_eq!(cache.import(exported), 1);
+    cache.close();
+}
+
+#[test]
+fn negative_response_with_cname_uses_the_soa_ttl_for_answers_and_authority() {
+    let mut settings = config();
+    settings.negative_ttl_seconds = 30;
+    let cache = Cache::new(settings);
+    let request = query("alias.example.", TYPE_A);
+    let mut response = Vec::new();
+    response.extend(0x2222u16.to_be_bytes());
+    response.extend(0x8183u16.to_be_bytes());
+    response.extend(1u16.to_be_bytes());
+    response.extend(1u16.to_be_bytes());
+    response.extend(1u16.to_be_bytes());
+    response.extend(0u16.to_be_bytes());
+    response.extend(name_wire("alias.example."));
+    response.extend(TYPE_A.to_be_bytes());
+    response.extend(CLASS_IN.to_be_bytes());
+    response.extend(name_wire("alias.example."));
+    response.extend(5u16.to_be_bytes());
+    response.extend(CLASS_IN.to_be_bytes());
+    response.extend(300u32.to_be_bytes());
+    let target = name_wire("missing.example.");
+    response.extend((target.len() as u16).to_be_bytes());
+    response.extend(&target);
+    response.extend(name_wire("example."));
+    response.extend(6u16.to_be_bytes());
+    response.extend(CLASS_IN.to_be_bytes());
+    response.extend(60u32.to_be_bytes());
+    let mut soa = name_wire("ns.example.");
+    soa.extend(name_wire("hostmaster.example."));
+    for value in [1u32, 60, 60, 60, 20] {
+        soa.extend(value.to_be_bytes());
+    }
+    response.extend((soa.len() as u16).to_be_bytes());
+    response.extend(&soa);
+
+    let meta = wire::parse_response(&response).expect("negative metadata");
+    assert_eq!(meta.answer_count, 1);
+    assert_eq!(meta.negative_ttl, Some(20));
+    assert_eq!(meta.answer_ttl_offsets.len(), 1);
+    assert_eq!(meta.authority_ttl_offsets.len(), 1);
+
+    assert!(cache.put(&request, &response));
+    let hit = cache.get(&request, true).expect("negative hit");
+    assert!(hit.is_negative);
+    let answer_offset = usize::from(meta.answer_ttl_offsets[0]);
+    let authority_offset = usize::from(meta.authority_ttl_offsets[0]);
+    let answer_ttl = u32::from_be_bytes(
+        hit.wire[answer_offset..answer_offset + 4]
+            .try_into()
+            .unwrap(),
+    );
+    let authority_ttl = u32::from_be_bytes(
+        hit.wire[authority_offset..authority_offset + 4]
+            .try_into()
+            .unwrap(),
+    );
+    assert!(
+        (19..=20).contains(&answer_ttl),
+        "answer ttl was {answer_ttl}"
+    );
+    assert!(
+        (19..=20).contains(&authority_ttl),
+        "authority ttl was {authority_ttl}"
+    );
+    assert_eq!(answer_ttl, authority_ttl);
     cache.close();
 }
 

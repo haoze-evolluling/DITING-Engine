@@ -11,6 +11,7 @@ const TYPE_OPT: u16 = 41;
 const TYPE_SVCB: u16 = 64;
 const TYPE_HTTPS: u16 = 65;
 const SVCB_KEY_ECH: u16 = 5;
+const RCODE_NAME_ERROR: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChainKind {
@@ -54,6 +55,7 @@ pub struct ResponseMeta {
     pub rcode: u8,
     pub answer_count: u16,
     pub min_ttl: Option<u32>,
+    pub negative_ttl: Option<u32>,
     pub answer_ttl_offsets: Vec<u16>,
     pub authority_ttl_offsets: Vec<u16>,
     pub chain_targets: Vec<ChainTarget>,
@@ -124,7 +126,8 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
             )?;
             parsed_answers += 1;
         } else if index < answer_count + authority_count {
-            if record.rrtype != TYPE_OPT && parsed_answers == 0 {
+            if record.rrtype != TYPE_OPT && (meta.rcode == RCODE_NAME_ERROR || parsed_answers == 0)
+            {
                 meta.authority_ttl_offsets.push(to_offset(header + 4)?);
             }
             if record.rrtype == TYPE_SOA && first_soa.is_none() {
@@ -145,12 +148,13 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
     // they must carry the same QNAME-reachable set the live path sees.
     meta.chain_targets = reachable_targets(&qnames, &aliases);
 
-    if meta.min_ttl.is_none() {
-        if let Some((soa_ttl, minttl)) = first_soa {
-            let mut ttl = minttl;
-            if ttl == 0 || (soa_ttl > 0 && soa_ttl < ttl) {
-                ttl = soa_ttl;
-            }
+    if let Some((soa_ttl, minttl)) = first_soa {
+        let mut ttl = minttl;
+        if ttl == 0 || (soa_ttl > 0 && soa_ttl < ttl) {
+            ttl = soa_ttl;
+        }
+        meta.negative_ttl = Some(ttl);
+        if meta.min_ttl.is_none() {
             meta.min_ttl = Some(ttl);
         }
     }
@@ -231,14 +235,12 @@ fn parse_answer(
             }
         }
         TYPE_SVCB | TYPE_HTTPS => {
-            if rd_length < 2 {
+            if rd_length < 3 {
                 return None;
             }
-            if rd_length > 2 {
-                let (_, end) = read_name(wire, rdata + 2, rdata_end)?;
-                if end > rdata_end {
-                    return None;
-                }
+            let (_, end) = read_name(wire, rdata + 2, rdata_end)?;
+            if end > rdata_end {
+                return None;
             }
         }
         _ => {}

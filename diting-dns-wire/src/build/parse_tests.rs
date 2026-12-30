@@ -564,6 +564,86 @@ fn stripping_ipv6_hints_keeps_other_svcb_params() {
 }
 
 #[test]
+fn caa_tags_must_be_ascii_alphanumeric_and_non_empty() {
+    let valid = reply()
+        .push_answer(rr(
+            "www.example.com.",
+            TYPE_CAA,
+            RData::Caa {
+                flags: 0,
+                tag: "issue".to_string(),
+                value: b"letsencrypt.org".to_vec(),
+            },
+        ))
+        .finish()
+        .expect("wire");
+    let parsed = ParsedMessage::parse(&valid).expect("valid CAA tag");
+    assert!(matches!(&parsed.answers[0].rdata, RData::Caa { tag, .. } if tag == "issue"));
+
+    for tag in ["", "is-sue", "is_sue", "iss\u{e9}"] {
+        let wire = reply()
+            .push_answer(rr(
+                "www.example.com.",
+                TYPE_CAA,
+                RData::Caa {
+                    flags: 0,
+                    tag: tag.to_string(),
+                    value: Vec::new(),
+                },
+            ))
+            .finish()
+            .expect("wire");
+        assert!(ParsedMessage::parse(&wire).is_none(), "tag {tag:?}");
+    }
+}
+
+#[test]
+fn svc_params_must_be_in_strictly_increasing_key_order() {
+    let valid = [0, 1, 0, 0, 0, 5, 0, 0];
+    let params = decode_svc_params(&valid).expect("ascending keys");
+    assert_eq!(params.len(), 2);
+    assert_eq!((params[0].key, params[1].key), (1, 5));
+
+    let duplicate = [0, 1, 0, 0, 0, 1, 0, 0];
+    assert!(decode_svc_params(&duplicate).is_none());
+    let unordered = [0, 5, 0, 0, 0, 1, 0, 0];
+    assert!(decode_svc_params(&unordered).is_none());
+}
+
+#[test]
+fn svcb_target_names_must_not_be_compressed() {
+    let query = query_wire();
+    let compressed = MessageBuilder::reply_to(&query)
+        .expect("reply")
+        .push_answer(rr(
+            "www.example.com.",
+            TYPE_HTTPS,
+            RData::Raw(vec![0, 1, 0xc0, 0x0c]),
+        ))
+        .finish()
+        .expect("wire");
+    assert!(ParsedMessage::parse(&compressed).is_none());
+
+    let two_bytes = MessageBuilder::reply_to(&query)
+        .expect("reply")
+        .push_answer(rr("www.example.com.", TYPE_HTTPS, RData::Raw(vec![0, 1])))
+        .finish()
+        .expect("wire");
+    assert!(ParsedMessage::parse(&two_bytes).is_none());
+
+    let root_target = MessageBuilder::reply_to(&query)
+        .expect("reply")
+        .push_answer(rr(
+            "www.example.com.",
+            TYPE_HTTPS,
+            RData::Raw(vec![0, 1, 0]),
+        ))
+        .finish()
+        .expect("wire");
+    assert!(ParsedMessage::parse(&root_target).is_some());
+}
+
+#[test]
 fn extended_rcode_is_split_across_header_and_opt() {
     let wire = reply().finish().expect("wire");
     let mut parsed = ParsedMessage::parse(&wire).expect("parse");

@@ -84,14 +84,14 @@ impl DynamicBlocks {
             entry.nx_domain_until_ns = now_ns.saturating_add(config.nx_domain_ns);
         }
         entries.insert(domain.to_string(), entry);
-
-        if escalated {
-            return RESPONSE_NX_DOMAIN;
-        }
         if entries.len() > MAX_ENTRIES {
             if let Some(key) = entries.keys().next().cloned() {
                 entries.remove(&key);
             }
+        }
+
+        if escalated {
+            return RESPONSE_NX_DOMAIN;
         }
         RESPONSE_NO_DATA
     }
