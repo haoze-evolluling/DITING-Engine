@@ -758,3 +758,62 @@ async fn a_malformed_request_target_answers_502_and_closes() {
     assert_eq!(response.status, 200);
     expect_close(&mut client).await;
 }
+
+#[tokio::test]
+async fn a_host_mismatch_answers_400_without_reaching_the_origin() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, ca_pem) = start_mitm(&engine, &authority, "host-mismatch");
+    let origin = Origin::start_tls("example.test", &authority, OriginMode::Record).await;
+    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 40013), TEST_APP);
+    let pipe = harness.client();
+    let mut client = tls_connect(pipe, &ca_pem, "example.test")
+        .await
+        .expect("trust the MITM certificate");
+    client
+        .write_all(&http_get("blocked.test", "/", "text/plain"))
+        .await
+        .expect("write the request");
+    let response = tokio::time::timeout(WAIT, ResponseReader::new().read(&mut client))
+        .await
+        .expect("a response arrives")
+        .expect("read the response");
+    assert_eq!(response.status, 400);
+    assert!(
+        origin.received().is_empty(),
+        "the mismatched request never reaches the origin"
+    );
+}
+
+#[tokio::test]
+async fn a_client_tls_failure_does_not_blacklist_the_host() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, _ca_pem) = start_mitm(&engine, &authority, "client-failure");
+    let origin = Origin::start_tls("example.test", &authority, OriginMode::Record).await;
+    for attempt in 0..3u16 {
+        let mut harness = Harness::start(
+            Arc::clone(&engine),
+            key_for(origin.addr, 40100 + attempt),
+            TEST_APP,
+        );
+        let mut client = harness.client();
+        let mut hello = support::build_client_hello("example.test", &["http/1.1"]);
+        hello.extend_from_slice(&[0x16, 0x03, 0x03, 0x00, 0x04, 0x0b, 0x00, 0x00, 0x00]);
+        client.write_all(&hello).await.expect("write hello");
+        client.eof();
+        let _ = tokio::time::timeout(WAIT, async {
+            while !harness.handler_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+    }
+    let mitm = engine.mitm_state().session().expect("session");
+    assert!(!mitm.filter().is_blacklisted("example.test", now_ms()));
+    assert_eq!(
+        mitm.filter_stats().failures,
+        0,
+        "client-side TLS failures must not count toward the host blacklist"
+    );
+}

@@ -196,10 +196,16 @@ fn policy_blocks(engine: &Engine, key: &TcpKey, uid: i32, hosts: &[String]) -> b
         let Some(verdict) = engine.policy().evaluate(host, &app, 0) else {
             continue;
         };
-        if verdict.blocked {
-            log_conn_block(engine, key, uid, host, &verdict.reason);
-            return true;
-        }
+        let Some(reason) = crate::pause::effective_block(
+            verdict.blocked,
+            &verdict.reason,
+            engine.block_paused(),
+            engine.allowlist_only(),
+        ) else {
+            continue;
+        };
+        log_conn_block(engine, key, uid, host, &reason);
+        return true;
     }
     false
 }
@@ -238,7 +244,8 @@ pub async fn relay_tcp(
     let target = netstack::socket_addr(key.local);
     let outbound = engine.outbound();
     let route = outbound.route_for(uid);
-    let filtering = engine.policy().filtering_active();
+    let filtering = engine.policy().filtering_active()
+        || (engine.allowlist_only() && engine.policy().is_active() && engine.policy().has_rules());
     let sniffable = is_sniffable_port(key.local.port) && (filtering || route == Route::Proxy);
     let mut peeked = Vec::new();
     let mut saw_eof = false;
@@ -573,7 +580,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        dial_target_for, is_sniffable_port, peek_needs_more, sniff_hosts, write_before_stall,
+        dial_target_for, is_sniffable_port, peek_needs_more, policy_blocks, sniff_hosts,
+        write_before_stall,
     };
     use crate::outbound::{Route, Target};
 
@@ -708,6 +716,38 @@ mod tests {
             dial_target_for(Route::Direct, address, Some("example.com")),
             Target::Ip(address)
         );
+    }
+
+    #[test]
+    fn connection_policy_blocks_respect_pause_and_allowlist_only() {
+        use std::sync::Arc;
+        let engine = Arc::new(crate::engine::Engine::new());
+        let error = engine.apply_rule_snapshot(
+            r#"{"filterEnabled":true,"globalAllow":["allowed.example"],"globalBlock":["blocked.example"]}"#,
+        );
+        assert!(error.is_empty(), "{error}");
+        let key = crate::netstack::TcpKey::new(
+            "10.0.0.1:443".parse().expect("local"),
+            "10.0.0.2:1234".parse().expect("remote"),
+        );
+        let blocked = vec!["blocked.example".to_string()];
+        assert!(policy_blocks(&engine, &key, 0, &blocked));
+        engine.set_block_pause_until(crate::engine::now_ms() + 60_000);
+        assert!(!policy_blocks(&engine, &key, 0, &blocked));
+        engine.set_block_pause_until(0);
+        engine.set_allowlist_only(true);
+        assert!(policy_blocks(
+            &engine,
+            &key,
+            0,
+            &["other.example".to_string()]
+        ));
+        assert!(!policy_blocks(
+            &engine,
+            &key,
+            0,
+            &["allowed.example".to_string()]
+        ));
     }
     #[tokio::test]
     async fn relay_forwards_both_directions_and_preserves_half_close() {

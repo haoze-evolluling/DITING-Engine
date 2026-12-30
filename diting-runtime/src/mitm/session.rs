@@ -530,7 +530,13 @@ impl Session {
         self.reap_tasks();
         let snapshot = self.settings().snapshot();
         let limits = snapshot.limits.clone();
-        let (host, port) = target(&request, &self.host, self.key.port);
+        let (host, port) = match target(&request, &self.host, self.key.port) {
+            Ok(target) => target,
+            Err(reason) => {
+                self.log_with(&snapshot, &self.host, "error", reason);
+                return self.sanitize(local::bad_request(reason));
+            }
+        };
         let head_request = request.method() == http::Method::HEAD;
         let upgrading = is_upgrade_request(request.headers());
         let client_upgrade = upgrading.then(|| hyper::upgrade::on(&mut request));

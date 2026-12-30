@@ -3,12 +3,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::engine::Engine;
 use crate::mitm::cancel::Cancel;
-use crate::mitm::local;
 use crate::mitm::session::{Session, SessionConfig, UpstreamDialer};
 use crate::outbound::Route;
 
@@ -167,35 +165,129 @@ impl Relay {
 
 pub fn domain_blocked(engine: &Engine, host: &str, package: &str) -> Option<String> {
     let host = diting_go_compat::text::go_lower(diting_go_compat::text::go_trim_space(host));
-    if host.is_empty() || !engine.policy().is_active() {
+    if host.is_empty() || !engine.policy().is_active() || !engine.policy().has_rules() {
         return None;
     }
     let verdict = engine.policy().evaluate(&host, package, 0)?;
-    if !verdict.blocked {
-        return None;
-    }
-    Some(if verdict.reason.is_empty() {
+    let reason = crate::pause::effective_block(
+        verdict.blocked,
+        &verdict.reason,
+        engine.block_paused(),
+        engine.allowlist_only(),
+    )?;
+    Some(if reason.is_empty() {
         "domain_rule".to_string()
     } else {
-        verdict.reason
+        reason
     })
 }
 
-pub fn target(request: &Request<Incoming>, flow_host: &str, default_port: u16) -> (String, u16) {
-    if let Some(authority) = request.uri().authority() {
-        return (
-            authority.host().to_string(),
-            authority.port_u16().unwrap_or(default_port),
-        );
-    }
-    if let Some(value) = request
-        .headers()
-        .get(http::header::HOST)
-        .and_then(|value| value.to_str().ok())
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn parse_authority(value: &str, default_port: u16) -> Result<(String, u16), &'static str> {
+    let value = value.trim();
+    if value.is_empty()
+        || !value.is_ascii()
+        || value.chars().any(|c| {
+            c.is_ascii_whitespace() || c.is_control() || matches!(c, '@' | '*' | '/' | '\\')
+        })
     {
-        return local::authority_parts(value, default_port);
+        return Err("invalid_host");
     }
-    (flow_host.to_string(), default_port)
+    let (host, port) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err("invalid_host");
+        };
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| "invalid_host")?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let Some(port) = tail.strip_prefix(':') else {
+                return Err("invalid_host");
+            };
+            parse_port(port)?
+        };
+        (host, port)
+    } else if let Some((host, port)) = value.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("invalid_host");
+        }
+        (host, parse_port(port)?)
+    } else {
+        (value, default_port)
+    };
+    let host = normalize_host(host);
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b':'))
+    {
+        return Err("invalid_host");
+    }
+    Ok((host, port))
+}
+
+fn parse_port(port: &str) -> Result<u16, &'static str> {
+    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err("invalid_host");
+    }
+    port.parse::<u16>().map_err(|_| "invalid_host")
+}
+
+fn authority_value(host: &str, port: u16, default_port: u16) -> String {
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == default_port {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+pub fn target<B>(
+    request: &Request<B>,
+    flow_host: &str,
+    default_port: u16,
+) -> Result<(String, u16), &'static str> {
+    let mut host_values = request.headers().get_all(http::header::HOST).iter();
+    let header_value = host_values.next();
+    if host_values.next().is_some() {
+        return Err("duplicate_host");
+    }
+    let header = match header_value {
+        Some(value) => {
+            let text = value.to_str().map_err(|_| "invalid_host")?;
+            Some(parse_authority(text, default_port)?)
+        }
+        None => None,
+    };
+    let uri = match request.uri().authority() {
+        Some(authority) => Some(parse_authority(authority.as_str(), default_port)?),
+        None => None,
+    };
+    if let (Some((uri_host, uri_port)), Some((header_host, header_port))) = (&uri, &header) {
+        if uri_host != header_host || uri_port != header_port {
+            return Err("host_mismatch");
+        }
+    }
+    let (host, port) = match (uri, header) {
+        (Some(target), _) => target,
+        (None, Some(target)) => target,
+        (None, None) => (normalize_host(flow_host), default_port),
+    };
+    let flow_host = normalize_host(flow_host);
+    if flow_host.is_empty() || host != flow_host {
+        return Err("host_mismatch");
+    }
+    Ok((host, port))
 }
 
 pub fn normalize_request<B>(
@@ -215,18 +307,10 @@ pub fn normalize_request<B>(
     } else {
         strip_hop_by_hop(&mut parts.headers);
     }
-    if !parts.headers.contains_key(http::header::HOST) {
-        let authority = if port == default_port {
-            host.to_string()
-        } else if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]:{port}")
-        } else {
-            format!("{host}:{port}")
-        };
-        if let Ok(value) = http::header::HeaderValue::from_str(&authority) {
-            parts.headers.insert(http::header::HOST, value);
-        }
-    }
+    let authority = authority_value(host, port, default_port);
+    let value = http::header::HeaderValue::from_str(&authority)
+        .map_err(|error| format!("Host header: {error}"))?;
+    parts.headers.insert(http::header::HOST, value);
     Ok(Request::from_parts(parts, body))
 }
 
@@ -415,5 +499,146 @@ mod tests {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(response.headers().get("connection").unwrap(), "close");
         assert!(response.headers().get("location").is_none());
+    }
+
+    fn request_with(uri: &str, hosts: &[&str]) -> Request<()> {
+        let mut request = Request::new(());
+        *request.uri_mut() = uri.parse().expect("uri");
+        for host in hosts {
+            request
+                .headers_mut()
+                .append(http::header::HOST, host.parse().expect("host"));
+        }
+        request
+    }
+
+    #[test]
+    fn a_matching_host_and_authority_resolve_the_target() {
+        let request = request_with("http://Allowed.Example./path", &["allowed.example."]);
+        assert_eq!(
+            target(&request, "allowed.example", 80),
+            Ok(("allowed.example".to_string(), 80))
+        );
+        let request = request_with(
+            "http://allowed.example:8080/path",
+            &["allowed.example:8080"],
+        );
+        assert_eq!(
+            target(&request, "allowed.example", 80),
+            Ok(("allowed.example".to_string(), 8080))
+        );
+        let request = request_with("/path", &["allowed.example"]);
+        assert_eq!(
+            target(&request, "allowed.example", 443),
+            Ok(("allowed.example".to_string(), 443))
+        );
+    }
+
+    #[test]
+    fn a_host_header_that_disagrees_with_the_authority_is_rejected() {
+        let request = request_with("http://allowed.example/", &["blocked.example"]);
+        assert_eq!(
+            target(&request, "allowed.example", 80),
+            Err("host_mismatch")
+        );
+    }
+
+    #[test]
+    fn duplicate_host_headers_are_rejected() {
+        let request = request_with("/", &["allowed.example", "blocked.example"]);
+        assert_eq!(
+            target(&request, "allowed.example", 443),
+            Err("duplicate_host")
+        );
+    }
+
+    #[test]
+    fn decorated_or_invalid_hosts_are_rejected() {
+        for host in [
+            "allowed.example@blocked.example",
+            "blocked.example:abc",
+            "blocked.example:80:90",
+            "*.allowed.example",
+        ] {
+            let request = request_with("/", &[host]);
+            assert_eq!(
+                target(&request, "allowed.example", 443),
+                Err("invalid_host"),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_for_another_flow_host_is_rejected() {
+        let request = request_with("/", &["blocked.example"]);
+        assert_eq!(
+            target(&request, "allowed.example", 443),
+            Err("host_mismatch")
+        );
+        let request = request_with("http://blocked.example/", &[]);
+        assert_eq!(
+            target(&request, "allowed.example", 443),
+            Err("host_mismatch")
+        );
+    }
+
+    #[test]
+    fn normalize_request_rewrites_host_to_the_validated_authority() {
+        let request = request_with("/path?x=1", &["Allowed.Example.:8080"]);
+        let normalized =
+            normalize_request(request, "allowed.example", 8080, 80).expect("normalize");
+        assert_eq!(normalized.uri().to_string(), "/path?x=1");
+        assert_eq!(
+            normalized
+                .headers()
+                .get_all(http::header::HOST)
+                .iter()
+                .count(),
+            1
+        );
+        assert_eq!(
+            normalized.headers().get(http::header::HOST).unwrap(),
+            "allowed.example:8080"
+        );
+
+        let request = request_with("/", &["allowed.example", "allowed.example"]);
+        let normalized =
+            normalize_request(request, "allowed.example", 443, 443).expect("normalize");
+        assert_eq!(
+            normalized.headers().get(http::header::HOST).unwrap(),
+            "allowed.example"
+        );
+        assert_eq!(
+            normalized
+                .headers()
+                .get_all(http::header::HOST)
+                .iter()
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn domain_blocked_honors_pause_and_allowlist_only() {
+        let engine = Engine::new();
+        let error = engine.apply_rule_snapshot(
+            r#"{"filterEnabled":true,"globalAllow":["allowed.example"],"globalBlock":["blocked.example"]}"#,
+        );
+        assert!(error.is_empty(), "{error}");
+        assert_eq!(
+            domain_blocked(&engine, "blocked.example", "app").as_deref(),
+            Some("blocked.example")
+        );
+        assert_eq!(domain_blocked(&engine, "allowed.example", "app"), None);
+        engine.set_block_pause_until(crate::engine::now_ms() + 60_000);
+        assert_eq!(domain_blocked(&engine, "blocked.example", "app"), None);
+        engine.set_block_pause_until(0);
+        engine.set_allowlist_only(true);
+        assert_eq!(
+            domain_blocked(&engine, "other.example", "app").as_deref(),
+            Some("allowlist_only")
+        );
+        assert_eq!(domain_blocked(&engine, "allowed.example", "app"), None);
     }
 }

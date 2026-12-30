@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use diting_dns_core::message::{extract, query_infos, TYPE_AAAA};
+use diting_dns_core::message::{extract, query_infos, Extracted, TYPE_AAAA};
 use diting_dns_wire::build::ParsedMessage;
 use diting_dns_wire::{response_chain, ChainTarget};
 
@@ -72,21 +72,35 @@ pub async fn forward(
                     }
                 }
                 if needs_synthesis {
-                    if let Some((wire, synthesized)) =
-                        super::dns64::maybe_synthesize(engine, query, domain, qtype, &hit.ip_list)
-                            .await
+                    match super::dns64::maybe_synthesize(
+                        engine,
+                        query,
+                        domain,
+                        qtype,
+                        &hit.ip_list,
+                        app_name,
+                    )
+                    .await
                     {
-                        cache.put_synthesized(query, &wire);
-                        engine.note_query(false);
-                        engine.log_row(|| {
-                            row(domain, false, qtype, started, app_name, client)
-                                .resolved_ips(synthesized)
-                                .cached(true)
-                                .cache_hit("HIT")
-                                .upstream("cache")
-                                .rcode(rcode_text(rcode))
-                        });
-                        return Some(with_client_id(wire, query));
+                        Err(reason) => {
+                            return block(
+                                engine, query, domain, qtype, &reason, started, app_name, client,
+                            )
+                        }
+                        Ok(Some((wire, synthesized))) => {
+                            cache.put_synthesized(query, &wire);
+                            engine.note_query(false);
+                            engine.log_row(|| {
+                                row(domain, false, qtype, started, app_name, client)
+                                    .resolved_ips(synthesized)
+                                    .cached(true)
+                                    .cache_hit("HIT")
+                                    .upstream("cache")
+                                    .rcode(rcode_text(rcode))
+                            });
+                            return Some(with_client_id(wire, query));
+                        }
+                        Ok(None) => {}
                     }
                 }
                 let resolved_ips = hit.resolved_ips;
@@ -282,20 +296,34 @@ pub async fn forward(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
                 }
-                if let Some((wire, synthesized)) =
-                    super::dns64::maybe_synthesize(engine, query, domain, qtype, &extracted.ips)
-                        .await
+                match super::dns64::maybe_synthesize(
+                    engine,
+                    query,
+                    domain,
+                    qtype,
+                    &extracted.ips,
+                    app_name,
+                )
+                .await
                 {
-                    cache.put_synthesized(query, &wire);
-                    engine.note_query(false);
-                    engine.log_row(|| {
-                        row(domain, false, qtype, started, app_name, client)
-                            .resolved_ips(synthesized)
-                            .cached(shared)
-                            .upstream(provider.clone())
-                            .rcode(rcode_text(extracted.rcode))
-                    });
-                    return Some(with_client_id(wire, query));
+                    Err(reason) => {
+                        return block(
+                            engine, query, domain, qtype, &reason, started, app_name, client,
+                        )
+                    }
+                    Ok(Some((wire, synthesized))) => {
+                        cache.put_synthesized(query, &wire);
+                        engine.note_query(false);
+                        engine.log_row(|| {
+                            row(domain, false, qtype, started, app_name, client)
+                                .resolved_ips(synthesized)
+                                .cached(shared)
+                                .upstream(provider.clone())
+                                .rcode(rcode_text(extracted.rcode))
+                        });
+                        return Some(with_client_id(wire, query));
+                    }
+                    Ok(None) => {}
                 }
                 engine.note_query(false);
                 engine.log_row(|| {
@@ -375,13 +403,53 @@ pub(crate) fn blocked_response_reason(
     app_name: &str,
 ) -> Option<String> {
     let chain = response_chain(response);
-    if let Some(reason) = blocked_chain(
+    evaluate_cached(
         engine,
         qnames,
+        false,
         chain.as_ref().map_or(&[][..], |chain| &chain.targets),
+        ips,
         qtype,
         app_name,
-    ) {
+    )
+}
+
+pub(crate) fn evaluate_response(
+    engine: &Engine,
+    qnames: &[String],
+    response: &[u8],
+    extracted: &Extracted,
+    qtype: u16,
+    app_name: &str,
+) -> Option<String> {
+    let chain = response_chain(response);
+    evaluate_cached(
+        engine,
+        qnames,
+        extracted.blocked,
+        chain.as_ref().map_or(&[][..], |chain| &chain.targets),
+        &extracted.ips,
+        qtype,
+        app_name,
+    )
+}
+
+pub(crate) fn evaluate_cached(
+    engine: &Engine,
+    qnames: &[String],
+    blocked: bool,
+    chain_targets: &[ChainTarget],
+    ips: &[String],
+    qtype: u16,
+    app_name: &str,
+) -> Option<String> {
+    if blocked {
+        return Some("upstream_dns".to_string());
+    }
+    if let Some(reason) = engine.ip_rules_blocked(ips.iter().map(String::as_str)) {
+        return Some(reason);
+    }
+    if let Some(reason) = blocked_chain(engine, qnames, chain_targets, qtype, app_name) {
         return Some(reason);
     }
     rebinding_blocked(engine, ips.iter().map(String::as_str))
@@ -752,3 +820,7 @@ mod tests {
         assert!(svcb.params.is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "forward_dns64_tests.rs"]
+mod dns64_tests;

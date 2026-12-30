@@ -671,10 +671,9 @@ async fn intercept_tls(
     };
     let client = match accepted {
         Ok(Ok(client)) => client,
-        Ok(Err(error)) => {
+        Ok(Err(_)) => {
             drop(upstream_stream);
             abort_handle.abort();
-            record_failure(&engine, &mitm, &hostname, &error.to_string());
             log_http(
                 &engine,
                 &mitm,

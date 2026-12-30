@@ -112,6 +112,15 @@ pub fn bad_gateway(reason: &str) -> Response<ResponseBody> {
     )
 }
 
+pub fn bad_request(reason: &str) -> Response<ResponseBody> {
+    full_response(
+        StatusCode::BAD_REQUEST,
+        "text/plain; charset=utf-8",
+        &[("Connection", "close".to_string())],
+        format!("DITING relay: {reason}\n"),
+    )
+}
+
 pub fn gateway_timeout(reason: &str) -> Response<ResponseBody> {
     full_response(
         StatusCode::GATEWAY_TIMEOUT,

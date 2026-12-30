@@ -83,10 +83,15 @@ impl Engine {
         }
     }
 
+    /// Controls DNS-layer policy blocking (domain rules, IP rules and CNAME
+    /// chains). Connection-layer SNI/Host blocking is independent: it follows
+    /// the policy snapshot's `filterEnabled` flag plus pause and allowlist-only
+    /// state.
     pub fn set_filter_dns(&self, enabled: bool) {
         self.filter_dns.store(enabled, Ordering::Release);
     }
 
+    /// Whether DNS-layer policy blocking is enabled; see [`Self::set_filter_dns`].
     pub fn filter_dns(&self) -> bool {
         self.filter_dns.load(Ordering::Acquire)
     }

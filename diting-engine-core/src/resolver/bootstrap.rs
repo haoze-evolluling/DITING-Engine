@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use diting_bootstrap_core::BootstrapKernel;
-use diting_dns_core::message::{extract, TYPE_A, TYPE_AAAA};
+use diting_dns_core::message::{extract, status, validate, TYPE_A, TYPE_AAAA};
 use diting_dns_wire::format_ipv4;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
@@ -16,6 +16,7 @@ use crate::protect::ProtectorHandle;
 pub const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 pub const BOOTSTRAP_PORT: &str = "53";
 const READ_BUFFER: usize = 2048;
+const MAX_INVALID_RESPONSES: usize = 8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct BootstrapIp {
@@ -251,33 +252,58 @@ async fn exchange(socket: &UdpSocket, host: &str, qtype: u16) -> Result<Option<S
             .send(&query)
             .await
             .map_err(|error| format!("write query to {}: {error}", peer_text(socket)))?;
-        let read = socket
-            .recv(&mut buffer)
-            .await
-            .map_err(|error| format!("read response from {}: {error}", peer_text(socket)))?;
-        Ok::<usize, String>(read)
-    };
-    let read = match timeout(QUERY_TIMEOUT, exchange_io).await {
-        Ok(result) => result?,
-        Err(_) => {
-            return Err(format!(
-                "read response from {}: timed out",
-                peer_text(socket)
-            ))
+        let mut invalid = 0usize;
+        loop {
+            let read = socket
+                .recv(&mut buffer)
+                .await
+                .map_err(|error| format!("read response from {}: {error}", peer_text(socket)))?;
+            let response = &buffer[..read];
+            let validation = validate(&query, response);
+            if validation.status != status::ACCEPTED {
+                if validation.status == status::UPSTREAM_RCODE {
+                    return Err(format!(
+                        "bootstrap {} returned {}",
+                        peer_text(socket),
+                        crate::resolver::plain::rcode_name(validation.rcode)
+                    ));
+                }
+                invalid += 1;
+                if invalid >= MAX_INVALID_RESPONSES {
+                    return Err(format!(
+                        "bootstrap {} sent only invalid responses (status {})",
+                        peer_text(socket),
+                        validation.status
+                    ));
+                }
+                continue;
+            }
+            let Some(extracted) = extract(response) else {
+                invalid += 1;
+                if invalid >= MAX_INVALID_RESPONSES {
+                    return Err("unpack DNS response: invalid message".to_string());
+                }
+                continue;
+            };
+            for record in &extracted.addresses {
+                match (qtype, record.address.len()) {
+                    (TYPE_A, 4) => return Ok(Some(format_ipv4(&record.address))),
+                    (TYPE_AAAA, 16) => {
+                        return Ok(Some(diting_dns_wire::format_ipv6(&record.address)))
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(None);
         }
     };
-
-    let Some(extracted) = extract(&buffer[..read]) else {
-        return Err("unpack DNS response: invalid message".to_string());
-    };
-    for record in &extracted.addresses {
-        match (qtype, record.address.len()) {
-            (TYPE_A, 4) => return Ok(Some(format_ipv4(&record.address))),
-            (TYPE_AAAA, 16) => return Ok(Some(diting_dns_wire::format_ipv6(&record.address))),
-            _ => {}
-        }
+    match timeout(QUERY_TIMEOUT, exchange_io).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "read response from {}: timed out",
+            peer_text(socket)
+        )),
     }
-    Ok(None)
 }
 
 fn peer_text(socket: &UdpSocket) -> String {
@@ -420,5 +446,119 @@ mod tests {
         assert_eq!(bootstrap.kernel.health_count(), 1);
         assert!(bootstrap.kernel.score("a", 1.0, now_ns()).sample_count > 0.0);
         assert_eq!(bootstrap.kernel.score("b", 1.0, now_ns()).sample_count, 0.0);
+    }
+
+    fn a_reply(query: &[u8], name: &str, address: std::net::Ipv4Addr) -> Vec<u8> {
+        use diting_dns_wire::build::{MessageBuilder, RData, ResourceRecord};
+        MessageBuilder::reply_to(query)
+            .expect("reply")
+            .push_answer(ResourceRecord::new(
+                name,
+                TYPE_A,
+                diting_dns_wire::CLASS_IN,
+                60,
+                RData::A(address),
+            ))
+            .finish()
+            .expect("response")
+    }
+
+    fn wrong_question_reply(query: &[u8], name: &str, qtype: u16) -> Vec<u8> {
+        use diting_dns_wire::build::{MessageBuilder, RData, ResourceRecord};
+        let header = diting_dns_wire::parse_header(query).expect("query header");
+        let mut response = MessageBuilder::query(name, qtype, diting_dns_wire::CLASS_IN)
+            .set_id(header.id)
+            .push_answer(ResourceRecord::new(
+                name,
+                TYPE_A,
+                diting_dns_wire::CLASS_IN,
+                60,
+                RData::A(std::net::Ipv4Addr::new(192, 0, 2, 99)),
+            ))
+            .finish()
+            .expect("response");
+        response[2] |= 0x80;
+        response
+    }
+
+    #[tokio::test]
+    async fn exchange_ignores_responses_with_a_wrong_id_or_question() {
+        use diting_dns_wire::build::{MessageBuilder, RData, ResourceRecord};
+        let server = UdpSocket::bind("127.0.0.1:0").await.expect("bind server");
+        let server_addr = server.local_addr().expect("server address");
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        client.connect(server_addr).await.expect("connect client");
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            let (read, peer) = server.recv_from(&mut buffer).await.expect("receive query");
+            let query = &buffer[..read];
+            let header = diting_dns_wire::parse_header(query).expect("query header");
+            let wrong_id = MessageBuilder::reply_to(query)
+                .expect("reply")
+                .set_id(header.id.wrapping_add(1))
+                .push_answer(ResourceRecord::new(
+                    "dns.example",
+                    TYPE_A,
+                    diting_dns_wire::CLASS_IN,
+                    60,
+                    RData::A(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+                ))
+                .finish()
+                .expect("wrong id");
+            server
+                .send_to(&wrong_id, peer)
+                .await
+                .expect("send wrong id");
+            let wrong_name = wrong_question_reply(query, "other.example", TYPE_A);
+            server
+                .send_to(&wrong_name, peer)
+                .await
+                .expect("send wrong name");
+            let wrong_type = wrong_question_reply(query, "dns.example", TYPE_AAAA);
+            server
+                .send_to(&wrong_type, peer)
+                .await
+                .expect("send wrong type");
+            let good = a_reply(query, "dns.example", std::net::Ipv4Addr::new(192, 0, 2, 7));
+            server.send_to(&good, peer).await.expect("send good");
+        });
+
+        let answer = exchange(&client, "dns.example", TYPE_A)
+            .await
+            .expect("exchange");
+        assert_eq!(answer.as_deref(), Some("192.0.2.7"));
+        responder.await.expect("responder");
+    }
+
+    #[tokio::test]
+    async fn exchange_rejects_a_stream_of_invalid_responses() {
+        use diting_dns_wire::build::MessageBuilder;
+        let server = UdpSocket::bind("127.0.0.1:0").await.expect("bind server");
+        let server_addr = server.local_addr().expect("server address");
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("bind client");
+        client.connect(server_addr).await.expect("connect client");
+        let responder = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            let (read, peer) = server.recv_from(&mut buffer).await.expect("receive query");
+            let query = &buffer[..read];
+            let header = diting_dns_wire::parse_header(query).expect("query header");
+            let wrong_id = MessageBuilder::reply_to(query)
+                .expect("reply")
+                .set_id(header.id.wrapping_add(1))
+                .finish()
+                .expect("wrong id");
+            for _ in 0..MAX_INVALID_RESPONSES {
+                server
+                    .send_to(&wrong_id, peer)
+                    .await
+                    .expect("send wrong id");
+            }
+        });
+
+        let error = exchange(&client, "dns.example", TYPE_A)
+            .await
+            .expect_err("only invalid responses must fail");
+        assert!(error.contains("invalid responses"), "{error}");
+        responder.await.expect("responder");
     }
 }
