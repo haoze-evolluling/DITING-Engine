@@ -138,9 +138,9 @@ fn udp_bindings_are_scoped_to_local_address_and_reclaimed_when_idle() {
     let peer: IpEndpoint = "10.0.0.2:50000".parse().unwrap();
     assert!(net.udp_send_now(v4, peer, b"a").is_ok());
     assert!(net.udp_send_now(v6, peer, b"b").is_ok());
-    net.expire_idle(Instant::from_millis(29_000));
+    let _ = net.expire_idle(Instant::from_millis(29_000));
     assert_eq!(net.udp_binding_count(), 2);
-    net.expire_idle(Instant::from_millis(31_000));
+    let _ = net.expire_idle(Instant::from_millis(31_000));
     assert_eq!(net.udp_binding_count(), 0, "idle bindings are reclaimed");
     assert_eq!(
         net.udp_send_now(v4, peer, b"a"),

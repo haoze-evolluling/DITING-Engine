@@ -2,7 +2,7 @@ pub mod handshake;
 pub mod udp;
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use diting_gate_core::route as scope;
@@ -172,29 +172,48 @@ pub trait StatusSink: Send + Sync + 'static {
 }
 
 #[derive(Default)]
+struct StatusState {
+    sink: Option<Arc<dyn StatusSink>>,
+    last: Option<(String, String)>,
+}
+
+#[derive(Default)]
 pub struct StatusDispatcher {
-    sink: RwLock<Option<Arc<dyn StatusSink>>>,
-    last: Mutex<(String, String)>,
+    state: Mutex<StatusState>,
 }
 
 impl StatusDispatcher {
     pub fn set(&self, sink: Option<Arc<dyn StatusSink>>) {
-        *self.sink.write().unwrap_or_else(|error| error.into_inner()) = sink;
+        let replay = {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.sink = sink;
+            match (&state.sink, &state.last) {
+                (Some(sink), Some((last_state, last_message))) => {
+                    Some((Arc::clone(sink), last_state.clone(), last_message.clone()))
+                }
+                _ => None,
+            }
+        };
+        if let Some((sink, state, message)) = replay {
+            sink.status(&state, &message);
+        }
     }
 
     pub fn report(&self, state: &str, message: &str) {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
-            if last.0 == state && last.1 == message {
+        let sink = {
+            let mut current = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            if current
+                .last
+                .as_ref()
+                .is_some_and(|(last_state, last_message)| {
+                    last_state == state && last_message == message
+                })
+            {
                 return;
             }
-            *last = (state.to_string(), message.to_string());
-        }
-        let sink = self
-            .sink
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
+            current.last = Some((state.to_string(), message.to_string()));
+            current.sink.clone()
+        };
         if let Some(sink) = sink {
             sink.status(state, message);
         }
@@ -482,5 +501,42 @@ mod tests {
         dispatcher.report("connecting", "");
         dispatcher.report("error", "boom");
         assert_eq!(recorder.0.lock().expect("recorder").len(), 2);
+    }
+
+    #[test]
+    fn a_new_sink_receives_the_last_status() {
+        struct Recorder(Mutex<Vec<(String, String)>>);
+        impl StatusSink for Recorder {
+            fn status(&self, state: &str, message: &str) {
+                self.0
+                    .lock()
+                    .expect("recorder")
+                    .push((state.to_string(), message.to_string()));
+            }
+        }
+        let dispatcher = StatusDispatcher::default();
+        dispatcher.report("connecting", "");
+        dispatcher.report("connecting", "");
+        let first = Arc::new(Recorder(Mutex::new(Vec::new())));
+        dispatcher.set(Some(first.clone()));
+        assert_eq!(
+            *first.0.lock().expect("recorder"),
+            vec![("connecting".to_string(), String::new())]
+        );
+
+        dispatcher.report("ready", "");
+        dispatcher.set(None);
+        dispatcher.report("error", "boom");
+        let second = Arc::new(Recorder(Mutex::new(Vec::new())));
+        dispatcher.set(Some(second.clone()));
+        assert_eq!(
+            *second.0.lock().expect("recorder"),
+            vec![("error".to_string(), "boom".to_string())]
+        );
+        assert_eq!(
+            first.0.lock().expect("recorder").len(),
+            2,
+            "the previous sink keeps its events"
+        );
     }
 }

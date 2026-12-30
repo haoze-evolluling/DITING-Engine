@@ -208,15 +208,14 @@ impl Netstack {
         self.mark_tcp_dirty(key);
     }
 
-    pub fn expire_idle(&mut self, now: Instant) {
+    pub fn expire_idle(&mut self, now: Instant) -> Vec<TcpKey> {
         if self.next_expire.is_some_and(|next| now < next) {
-            return;
+            return Vec::new();
         }
         self.next_expire = Some(now + EXPIRE_INTERVAL);
 
         let idle = self.limits.tcp_idle;
-        let mut expired = std::mem::take(&mut self.expire_scratch);
-        expired.clear();
+        let mut expired = Vec::new();
         let mut changed = Vec::new();
         for (key, flow) in &self.tcp {
             if flow.closed {
@@ -237,8 +236,8 @@ impl Netstack {
         for key in &changed {
             self.mark_tcp_dirty(key);
         }
-        self.expire_scratch = expired;
         self.expire_idle_udp(now);
+        expired
     }
 
     pub(super) fn open_tcp(&mut self, key: TcpKey, now: Instant) {

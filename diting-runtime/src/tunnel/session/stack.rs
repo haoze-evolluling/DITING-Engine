@@ -121,7 +121,7 @@ pub(super) fn spawn_stack(
                 while let Some(packet) = net.take_egress() {
                     egress.push(packet);
                 }
-                net.expire_idle(netstack::now());
+                expire_idle_flows(&mut flows, &mut writes, &mut net, netstack::now());
 
                 if last_publish.elapsed() >= STATS_PUBLISH_INTERVAL {
                     last_publish = Instant::now();
@@ -235,6 +235,22 @@ fn current_flow(flows: &HashMap<TcpKey, Flow>, flow: FlowKey) -> bool {
         .is_some_and(|current| current.generation == flow.generation)
 }
 
+fn expire_idle_flows(
+    flows: &mut HashMap<TcpKey, Flow>,
+    writes: &mut WriteBacklog,
+    net: &mut Netstack,
+    now: smoltcp::time::Instant,
+) {
+    for key in net.expire_idle(now) {
+        if let Some(flow) = flows.remove(&key) {
+            if let Some(cancel) = flow.cancel {
+                let _ = cancel.send(true);
+            }
+        }
+        writes.forget(&key);
+    }
+}
+
 fn abort_all_flows(
     flows: &mut HashMap<TcpKey, Flow>,
     udp_relays: &mut UdpRelays,
@@ -328,5 +344,58 @@ mod tests {
             !flows.contains_key(&key),
             "the current generation still aborts its flow"
         );
+    }
+
+    #[test]
+    fn idle_flows_expire_with_session_state_and_tasks_cleaned_up() {
+        use crate::netstack::Limits;
+        use crate::test_wire as wire;
+        use smoltcp::wire::TcpControl;
+
+        let limits = Limits {
+            tcp_idle: smoltcp::time::Duration::from_secs(5),
+            ..Limits::default()
+        };
+        let mut net = Netstack::new(limits);
+        let key = key();
+        let now = crate::netstack::now();
+        net.ingress(
+            wire::emit_tcp(key.remote, key.local, 1000, None, TcpControl::Syn, &[]),
+            now,
+        );
+        net.poll(now);
+        let opened = net.take_opened().expect("syn opens a flow");
+        let (tx, mut rx) = mpsc::channel(1);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let mut flows = HashMap::new();
+        flows.insert(
+            opened,
+            Flow {
+                tx,
+                context: FlowContext::default(),
+                cancel: Some(cancel_tx),
+                generation: 1,
+            },
+        );
+        let mut writes = WriteBacklog::default();
+        let credit = Arc::new(Semaphore::new(1));
+        writes.enqueue(key, b"pending", Some(Arc::clone(&credit)), &mut net);
+
+        expire_idle_flows(
+            &mut flows,
+            &mut writes,
+            &mut net,
+            now + smoltcp::time::Duration::from_secs(6),
+        );
+
+        assert!(flows.is_empty(), "the expired flow leaves the session map");
+        assert!(net.tcp_flow(&key).is_none(), "the netstack flow is gone");
+        assert_eq!(net.stats().tcp_expired, 1);
+        assert!(*cancel_rx.borrow(), "flow tasks are cancelled");
+        assert!(
+            matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected)),
+            "dropping the flow closes the inbound channel"
+        );
+        assert!(credit.is_closed(), "pending write credit is released");
     }
 }

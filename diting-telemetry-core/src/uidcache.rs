@@ -116,6 +116,12 @@ impl FlowUidCache {
         );
     }
 
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.entries.clear();
+        state.next_seq = 0;
+    }
+
     pub fn len(&self) -> u32 {
         u32::try_from(self.lock().entries.len()).unwrap_or(u32::MAX)
     }
@@ -197,6 +203,12 @@ impl UidPackageCache {
                 seq,
             },
         );
+    }
+
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.entries.clear();
+        state.next_seq = 0;
     }
 
     pub fn len(&self) -> u32 {

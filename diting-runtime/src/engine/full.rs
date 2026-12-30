@@ -44,6 +44,7 @@ impl Engine {
                 return Ok(());
             }
         }
+        let session = Session::start(Arc::clone(self), link).map_err(EngineError::state)?;
         self.connlog.reset();
         self.flows
             .lock()
@@ -51,7 +52,6 @@ impl Engine {
             .reset();
         self.total_queries.store(0, Ordering::Relaxed);
         self.blocked_queries.store(0, Ordering::Relaxed);
-        let session = Session::start(Arc::clone(self), link).map_err(EngineError::state)?;
         *slot = Some(session);
         drop(slot);
         let outbound = self.outbound();
@@ -69,12 +69,12 @@ impl Engine {
         link: Arc<dyn PacketLink>,
     ) -> crate::error::EngineResult<()> {
         let mut slot = self.full.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(session) = slot.take() {
-            session.stop();
-        }
         let session = Session::start(Arc::clone(self), link).map_err(EngineError::state)?;
-        *slot = Some(session);
+        let previous = slot.replace(session);
         drop(slot);
+        if let Some(previous) = previous {
+            previous.stop();
+        }
         let ticker_running = self
             .ticker
             .lock()
@@ -187,5 +187,28 @@ impl Engine {
         if let Some(running) = running {
             running.store(false, Ordering::Release);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::MemoryLink;
+
+    #[test]
+    fn restart_replaces_the_running_session_after_the_new_one_starts() {
+        let engine = Arc::new(Engine::new());
+        let first = Arc::new(MemoryLink::new(1400));
+        engine.start_full_with_link(first.clone()).expect("start");
+        assert!(engine.is_full_running());
+        let second = Arc::new(MemoryLink::new(1400));
+        engine
+            .restart_full_with_link(second.clone())
+            .expect("restart");
+        assert!(engine.is_full_running());
+        assert!(first.is_closed(), "the previous link is closed");
+        assert!(!second.is_closed());
+        engine.stop_full();
+        assert!(second.is_closed());
     }
 }

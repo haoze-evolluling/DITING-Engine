@@ -48,23 +48,29 @@ impl Attribution {
 
     pub fn install_uid_resolver(&self, resolver: Arc<dyn UidResolver>) {
         *self.uid_slot() = Some(resolver);
+        self.flows.clear();
     }
 
     pub fn install_app_resolver(&self, resolver: Arc<dyn AppUidResolver>) {
         *self.app_slot() = Some(resolver);
+        self.packages.clear();
     }
 
     pub fn clear(&self) {
         *self.uid_slot() = None;
         *self.app_slot() = None;
+        self.flows.clear();
+        self.packages.clear();
     }
 
     pub fn clear_uid_resolver(&self) {
         *self.uid_slot() = None;
+        self.flows.clear();
     }
 
     pub fn clear_app_resolver(&self) {
         *self.app_slot() = None;
+        self.packages.clear();
     }
 
     pub fn uid_for(&self, protocol: i32, app: IpEndpoint, server: IpEndpoint, now_ns: i64) -> i32 {
@@ -180,6 +186,13 @@ mod tests {
         }
     }
 
+    struct Renamed;
+    impl AppUidResolver for Renamed {
+        fn package_for(&self, uid: i32) -> String {
+            format!("renamed{uid}")
+        }
+    }
+
     fn endpoints() -> (IpEndpoint, IpEndpoint) {
         (
             "10.0.0.2:1234".parse().expect("app"),
@@ -223,6 +236,51 @@ mod tests {
         let (app, server) = endpoints();
         assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 0), -1);
         assert_eq!(attribution.display_name(4242, 0), "uid:4242");
+    }
+
+    #[test]
+    fn replacing_a_resolver_invalidates_its_cached_results() {
+        let attribution = Attribution::new();
+        let first = Arc::new(Fixed(111, AtomicUsize::new(0)));
+        attribution.install_uid_resolver(first.clone());
+        attribution.install_app_resolver(Arc::new(Names));
+        let (app, server) = endpoints();
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 0), 111);
+        assert_eq!(attribution.package_for(111, 0), "app111");
+
+        let second = Arc::new(Fixed(222, AtomicUsize::new(0)));
+        attribution.install_uid_resolver(second.clone());
+        attribution.install_app_resolver(Arc::new(Renamed));
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 1), 222);
+        assert_eq!(second.1.load(Ordering::Relaxed), 1);
+        assert_eq!(attribution.package_for(111, 1), "renamed111");
+    }
+
+    #[test]
+    fn clearing_resolvers_forgets_cached_uids_and_packages() {
+        let attribution = Attribution::new();
+        let counter = Arc::new(Fixed(10123, AtomicUsize::new(0)));
+        attribution.install_uid_resolver(counter.clone());
+        attribution.install_app_resolver(Arc::new(Names));
+        let (app, server) = endpoints();
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 0), 10123);
+        assert_eq!(attribution.package_for(10123, 0), "app10123");
+
+        attribution.clear_uid_resolver();
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 1), -1);
+        assert_eq!(attribution.package_for(10123, 1), "app10123");
+
+        attribution.clear_app_resolver();
+        assert_eq!(attribution.package_for(10123, 1), "");
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 1), -1);
+
+        attribution.install_uid_resolver(counter.clone());
+        attribution.install_app_resolver(Arc::new(Names));
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 2), 10123);
+        assert_eq!(attribution.package_for(10123, 2), "app10123");
+        attribution.clear();
+        assert_eq!(attribution.uid_for(PROTOCOL_TCP, app, server, 3), -1);
+        assert_eq!(attribution.package_for(10123, 3), "");
     }
 
     #[test]
