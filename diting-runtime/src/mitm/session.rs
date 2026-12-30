@@ -932,8 +932,16 @@ fn empty_body() -> RequestBody {
 }
 
 fn strip_response_hop_by_hop(headers: &mut http::HeaderMap) {
+    let trailers: Vec<http::HeaderValue> = headers
+        .get_all(http::header::TRAILER)
+        .iter()
+        .cloned()
+        .collect();
     strip_hop_by_hop(headers);
     headers.remove(http::header::TE);
+    for value in trailers {
+        headers.append(http::header::TRAILER, value);
+    }
 }
 
 fn is_idempotent(method: &http::Method) -> bool {

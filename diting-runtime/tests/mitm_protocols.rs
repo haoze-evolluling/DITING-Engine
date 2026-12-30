@@ -409,6 +409,13 @@ async fn host_scope_checks_ports_and_rule_order() {
     .await;
     let origin_pem = origin_ca_pem(&authority);
     let port = origin.addr.port();
+    let skip_origin = Origin::start_tls(
+        "skip.scope.test",
+        &authority,
+        OriginMode::Hyper(HyperReply::Fixed(HttpReply::text("scope-body"))),
+    )
+    .await;
+    let skip_port = skip_origin.addr.port();
 
     mitm.set_host_list(&format!("a.scope.test:{port}"))
         .expect("valid host list");
@@ -444,9 +451,15 @@ async fn host_scope_checks_ports_and_rule_order() {
         .expect("read response");
     assert_eq!(response.body_text(), "scope-body");
 
-    mitm.set_host_list(&format!("-skip.scope.test:{port},*.scope.test:{port}"))
-        .expect("valid host list");
-    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 42012), TEST_APP);
+    mitm.set_host_list(&format!(
+        "-skip.scope.test:{skip_port},*.scope.test:{skip_port}"
+    ))
+    .expect("valid host list");
+    let mut harness = Harness::start(
+        Arc::clone(&engine),
+        key_for(skip_origin.addr, 42012),
+        TEST_APP,
+    );
     let pipe = harness.client();
     let mut client = tls_connect(pipe, &origin_pem, "skip.scope.test")
         .await
@@ -471,9 +484,15 @@ async fn host_scope_checks_ports_and_rule_order() {
         .expect("read response");
     assert_eq!(response.body_text(), "scope-body");
 
-    mitm.set_host_list(&format!("*.scope.test:{port},-skip.scope.test:{port}"))
-        .expect("valid host list");
-    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 42013), TEST_APP);
+    mitm.set_host_list(&format!(
+        "*.scope.test:{skip_port},-skip.scope.test:{skip_port}"
+    ))
+    .expect("valid host list");
+    let mut harness = Harness::start(
+        Arc::clone(&engine),
+        key_for(skip_origin.addr, 42013),
+        TEST_APP,
+    );
     let pipe = harness.client();
     let mut client = tls_connect(pipe, &ca_pem, "skip.scope.test")
         .await
