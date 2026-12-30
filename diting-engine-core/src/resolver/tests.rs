@@ -1,4 +1,4 @@
-use super::{build_query, random_id};
+use super::{build_query, random_id, validate_domain};
 
 const HEADER_LEN: usize = 12;
 
@@ -64,4 +64,39 @@ fn names_are_limited_to_255_wire_octets() {
 fn transaction_ids_use_the_random_source_and_fit_the_wire_field() {
     let id = random_id().expect("os entropy");
     assert_eq!(id.to_be_bytes().len(), 2);
+}
+
+#[test]
+fn illegal_hostname_characters_are_rejected() {
+    for domain in [
+        "bad host",
+        "bad\thost",
+        "bad\nhost",
+        "bad\0host",
+        "user@example.com",
+        "exa/mple.com",
+        "*.example.com",
+    ] {
+        assert!(
+            build_query(domain, 1).is_err(),
+            "{domain:?} must be rejected"
+        );
+        assert!(
+            validate_domain(domain).is_err(),
+            "{domain:?} must be rejected"
+        );
+    }
+    assert!(validate_domain("example.com").is_ok());
+    assert!(validate_domain("_dns.resolver.arpa").is_ok());
+}
+
+#[test]
+fn ascii_case_is_folded_and_idn_names_use_punycode() {
+    let upper = build_query("EXAMPLE.COM", 1).expect("valid name");
+    let lower = build_query("example.com", 1).expect("valid name");
+    assert_eq!(&upper[2..], &lower[2..]);
+
+    let idn = build_query("bücher.example", 1).expect("valid IDN");
+    let punycode = build_query("xn--bcher-kva.example", 1).expect("valid punycode");
+    assert_eq!(&idn[2..], &punycode[2..]);
 }

@@ -161,6 +161,114 @@ fn disabled_rules_fall_through_to_the_parent_suffix() {
 }
 
 #[test]
+fn trailing_dot_rule_patterns_match_normalized_queries() {
+    let json = serde_json::json!({
+        "filterEnabled": true,
+        "globalBlock": [
+            "Blocked.Example.",
+            "AllowParent.Example.",
+            "AppParent.Example.",
+            "*.WildBlock.Example."
+        ],
+        "globalAllow": ["Allowed.AllowParent.Example."],
+        "globalImportant": ["Important.Example."],
+        "appRules": {
+            "com.app": {
+                "block": ["AppBlock.Example."],
+                "allow": ["Allowed.AppParent.Example."],
+                "important": ["AppImportant.Example."]
+            }
+        },
+        "invertedBlock": [{"pattern": "Inverted.Example."}],
+        "invertedAllow": [{"pattern": "Keep.Inverted.Example."}],
+        "specialBlock": [
+            {"pattern": "Special.Example.", "source": "custom"},
+            {"pattern": "*.WildSpecial.Example.", "source": "custom", "isWildcard": true}
+        ],
+        "specialAllow": [{"pattern": "Allow.Special.Example."}],
+    });
+    let request = RuleSnapshot::parse(json.to_string().as_bytes()).expect("parse");
+    let snapshot = Snapshot::build(&request);
+
+    assert!(snapshot.evaluate("blocked.example", "", 1).blocked);
+    assert!(snapshot.evaluate("sub.blocked.example", "", 1).blocked);
+    assert_eq!(
+        snapshot.evaluate("blocked.example", "", 1).reason,
+        "blocked.example"
+    );
+
+    assert!(
+        !snapshot
+            .evaluate("allowed.allowparent.example", "", 1)
+            .blocked
+    );
+    assert!(
+        snapshot
+            .evaluate("other.allowparent.example", "", 1)
+            .blocked
+    );
+
+    assert!(snapshot.evaluate("important.example", "", 1).blocked);
+    assert!(snapshot.evaluate("x.wildblock.example", "", 1).blocked);
+
+    assert!(snapshot.evaluate("appblock.example", "com.app", 1).blocked);
+    assert!(
+        snapshot
+            .evaluate("appimportant.example", "com.app", 1)
+            .blocked
+    );
+    assert!(
+        !snapshot
+            .evaluate("allowed.appparent.example", "com.app", 1)
+            .blocked
+    );
+
+    assert!(snapshot.evaluate("inverted.example", "", 1).blocked);
+    assert!(!snapshot.evaluate("keep.inverted.example", "", 1).blocked);
+
+    assert!(snapshot.evaluate("special.example", "", 1).blocked);
+    assert!(snapshot.evaluate("x.wildspecial.example", "", 1).blocked);
+    assert!(!snapshot.evaluate("allow.special.example", "", 1).blocked);
+}
+
+#[test]
+fn dotted_disabled_rule_disables_the_trie_entry() {
+    let (_, expected) = snapshot_with_trie("basic");
+    let pattern = expected
+        .keys()
+        .find(|pattern| pattern.contains('.'))
+        .expect("a nested pattern")
+        .clone();
+    let root = fixtures();
+    let image = fs::read(root.join("basic.dtri")).expect("image");
+    let path = std::env::temp_dir().join(format!(
+        "diting-policy-core-disabled-dot-{}.dtri",
+        std::process::id()
+    ));
+    fs::write(&path, image).expect("write image");
+    let trie_json = serde_json::json!({ "blockTriePath": path.to_string_lossy() });
+    let active =
+        Snapshot::build(&RuleSnapshot::parse(trie_json.to_string().as_bytes()).expect("parse"));
+    assert!(
+        active.evaluate(&pattern, "", 1).blocked,
+        "fixture pattern is active without disabled rules"
+    );
+
+    let json = serde_json::json!({
+        "blockTriePath": path.to_string_lossy(),
+        "disabledRules": [format!("{}.", pattern.to_uppercase())],
+    });
+    let request = RuleSnapshot::parse(json.to_string().as_bytes()).expect("parse");
+    let snapshot = Snapshot::build(&request);
+    let decision = snapshot.evaluate(&pattern, "", 1);
+    let parent_hit = pattern
+        .match_indices('.')
+        .map(|(dot, _)| &pattern[dot + 1..])
+        .any(|suffix| expected.contains_key(suffix));
+    assert_eq!(decision.blocked, parent_hit, "got {decision:?}");
+}
+
+#[test]
 fn subscription_special_rules_report_their_source_tag() {
     let json = serde_json::json!({
         "specialBlock": [

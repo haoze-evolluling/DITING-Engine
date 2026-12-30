@@ -59,7 +59,7 @@ impl SpecialRule {
             };
             rule.rx_prefix = regex_go::anchored_prefix(&anchored);
         } else {
-            rule.pattern = go_lower(&rule.pattern).into_owned();
+            rule.pattern = go_lower_trim_dot(&rule.pattern);
             if cfg.is_wildcard.unwrap_or(false) || rule.pattern.contains('*') {
                 rule.wildcard = WildcardMatcher::new(&rule.pattern);
             }
@@ -257,6 +257,25 @@ mod tests {
         assert!(rule.matches("banner7.x.cn", "", 1));
         assert!(!rule.matches("other.io", "", 1));
         assert!(!rule.matches("\u{4e2d}\u{56fd}.example", "", 1));
+    }
+
+    #[test]
+    fn trailing_root_dots_are_trimmed_for_plain_and_wildcard_patterns() {
+        let plain = rule(
+            serde_json::json!({"pattern": " Example.COM. ", "source": "s"}),
+            false,
+        );
+        assert_eq!(plain.pattern, "example.com");
+        assert!(plain.matches("example.com", "", 1));
+        assert!(plain.matches("ads.example.com", "", 1));
+
+        let wildcard = rule(
+            serde_json::json!({"pattern": "*.Ads.Example.", "source": "s"}),
+            false,
+        );
+        assert_eq!(wildcard.pattern, "*.ads.example");
+        assert!(wildcard.matches("x.ads.example", "", 1));
+        assert!(!wildcard.matches("x.ads.example.net", "", 1));
     }
 
     #[test]

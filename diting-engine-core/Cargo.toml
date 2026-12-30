@@ -31,6 +31,7 @@ diting-dns-core = { path = "../diting-dns-core" }
 diting-dns-wire = { path = "../diting-dns-wire" }
 diting-gate-core = { path = "../diting-gate-core" }
 diting-go-compat = { path = "../diting-go-compat" }
+diting-name-core = { path = "../diting-name-core" }
 diting-proxy-core = { path = "../diting-proxy-core" }
 diting-ratelimit-core = { path = "../diting-ratelimit-core" }
 diting-resolver-core = { path = "../diting-resolver-core" }

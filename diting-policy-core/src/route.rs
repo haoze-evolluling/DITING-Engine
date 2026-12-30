@@ -49,7 +49,7 @@ fn domain_matches(pattern: &str, host: &str) -> bool {
             && host.as_bytes()[host.len() - rest.len() - 1] == b'.';
     }
     if let Some(rest) = pattern.strip_prefix('.') {
-        return host.ends_with(rest) && host.len() > rest.len();
+        return !rest.is_empty() && crate::text::domain_or_suffix(&host, rest);
     }
     host == pattern
         || (host.len() > pattern.len()
@@ -122,6 +122,19 @@ mod tests {
         assert!(evaluate(&rules, "api.example.com", "").matched);
         assert!(!evaluate(&rules, "notexample.com", "").matched);
         assert!(!evaluate(&rules, "example.com.evil.net", "").matched);
+    }
+
+    #[test]
+    fn dot_prefixed_suffix_requires_a_label_boundary() {
+        let rules = vec![rule(MatchKind::Domain, ".example.com", 10, "cn")];
+        assert!(evaluate(&rules, "example.com", "").matched);
+        assert!(evaluate(&rules, "api.example.com", "").matched);
+        assert!(!evaluate(&rules, "notexample.com", "").matched);
+        assert!(!evaluate(&rules, "xexample.com", "").matched);
+        assert!(!evaluate(&rules, "example.com.evil.net", "").matched);
+
+        let dot_only = vec![rule(MatchKind::Domain, ".", 10, "cn")];
+        assert!(!evaluate(&dot_only, "example.com", "").matched);
     }
 
     #[test]

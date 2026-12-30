@@ -180,9 +180,6 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
         ..Extracted::default()
     };
     let mut offset = 12usize;
-    if offset == response.len() {
-        return Some(extracted);
-    }
     for _ in 0..header.question_count {
         let (question, next) = parse_question(response, offset, true)?;
         offset = next;
@@ -196,9 +193,6 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
     let mut ext_rcode: Option<u16> = None;
 
     for index in 0..total {
-        if offset == response.len() {
-            break;
-        }
         let cursor = skip_name(response, offset, response.len())?;
         let record = read_record_header(response, cursor)?;
         let rdata = cursor + RECORD_HEADER_LEN;
@@ -348,7 +342,12 @@ fn parse_sections(wire: &[u8]) -> Option<Sections> {
         )),
         rcode: (header.flags & 0xf) as u16,
     };
-    if offset == wire.len() {
+    if offset == wire.len()
+        && (!header.is_response()
+            || (header.answer_count == 0
+                && header.authority_count == 0
+                && header.additional_count == 0))
+    {
         return Some(sections);
     }
     for _ in 0..header.question_count {
@@ -364,9 +363,6 @@ fn parse_sections(wire: &[u8]) -> Option<Sections> {
     let total = answer_end + header.additional_count as usize;
     let mut ext_rcode: Option<u16> = None;
     for index in 0..total {
-        if offset == wire.len() {
-            break;
-        }
         let cursor = skip_name(wire, offset, wire.len())?;
         let record = read_record_header(wire, cursor)?;
         let rdata = cursor + RECORD_HEADER_LEN;

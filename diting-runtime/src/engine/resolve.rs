@@ -251,7 +251,14 @@ mod tests {
     #[test]
     fn invalid_domains_return_error_json_before_reaching_a_resolver() {
         let engine = Engine::new();
-        for domain in ["", ".", "a..b", &"a".repeat(64)] {
+        for domain in [
+            "",
+            ".",
+            "a..b",
+            &"a".repeat(64),
+            "bad host",
+            "user@example.com",
+        ] {
             let document = engine.block_on(engine.resolve_domain(domain, true));
             let parsed: serde_json::Value = serde_json::from_str(&document).expect("error json");
             assert!(parsed.get("ips").is_none(), "{domain:?}: {document}");

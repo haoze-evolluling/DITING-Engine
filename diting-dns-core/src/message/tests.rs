@@ -372,6 +372,52 @@ fn trailing_bytes_after_the_declared_sections_are_rejected() {
 }
 
 #[test]
+fn declared_records_missing_from_the_wire_are_rejected() {
+    let q = query("example.com.", TYPE_A);
+
+    let mut missing_answer = header(0x1234, 0x8180, 1, 1, 0, 0);
+    missing_answer.extend_from_slice(&question("example.com.", TYPE_A));
+    assert_eq!(
+        validate(&q, &missing_answer).status,
+        status::INVALID_RESPONSE
+    );
+    assert!(extract(&missing_answer).is_none());
+
+    let mut missing_authority = a_answer("example.com.", [1, 2, 3, 4]);
+    missing_authority[8..10].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(
+        validate(&q, &missing_authority).status,
+        status::INVALID_RESPONSE
+    );
+    assert!(extract(&missing_authority).is_none());
+
+    let mut missing_additional = a_answer("example.com.", [1, 2, 3, 4]);
+    missing_additional[10..12].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(
+        validate(&q, &missing_additional).status,
+        status::INVALID_RESPONSE
+    );
+    assert!(extract(&missing_additional).is_none());
+
+    let mut truncated_record = header(0x1234, 0x8180, 1, 1, 0, 0);
+    truncated_record.extend_from_slice(&question("example.com.", TYPE_A));
+    let full_record = record("example.com.", TYPE_A, 60, &[1, 2, 3, 4]);
+    truncated_record.extend_from_slice(&full_record[..full_record.len() - 2]);
+    assert_eq!(
+        validate(&q, &truncated_record).status,
+        status::INVALID_RESPONSE
+    );
+    assert!(extract(&truncated_record).is_none());
+
+    let header_only_question = header(0x1234, 0x8180, 1, 0, 0, 0);
+    assert_eq!(
+        validate(&q, &header_only_question).status,
+        status::QUESTION_COUNT
+    );
+    assert!(extract(&header_only_question).is_none());
+}
+
+#[test]
 fn svcb_records_shorter_than_three_bytes_are_rejected() {
     let mut wire = header(0x1234, 0x8180, 1, 1, 0, 0);
     wire.extend_from_slice(&question("example.com.", TYPE_HTTPS));

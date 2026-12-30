@@ -6,7 +6,7 @@ use crate::glob::WildcardMatcher;
 use crate::json;
 use crate::special::SpecialRule;
 use crate::suffix::domain_suffixes;
-use crate::text::{domain_or_suffix, go_lower_trim};
+use crate::text::{domain_or_suffix, go_lower_trim, go_lower_trim_dot};
 use crate::wildcard_index::WildcardIndex;
 
 #[derive(Default)]
@@ -70,7 +70,7 @@ pub(crate) enum GlobSlot<'a> {
 }
 
 pub(crate) fn parse_inverted(config: &json::InvertedRule) -> Option<InvertedRule> {
-    let pattern = go_lower_trim(config.pattern.as_deref().unwrap_or(""));
+    let pattern = go_lower_trim_dot(config.pattern.as_deref().unwrap_or(""));
     if pattern.is_empty() {
         return None;
     }

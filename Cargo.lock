@@ -374,6 +374,7 @@ dependencies = [
  "diting-dns-wire",
  "diting-gate-core",
  "diting-go-compat",
+ "diting-name-core",
  "diting-proxy-core",
  "diting-ratelimit-core",
  "diting-resolver-core",

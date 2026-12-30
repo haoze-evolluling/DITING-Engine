@@ -16,7 +16,7 @@ use crate::tables::{
     parse_inverted, parse_special, skipped_inverted, wildcard_list, AppRuleBucket, GlobSlot,
     InvertedRule,
 };
-use crate::text::go_lower_trim;
+use crate::text::{go_lower_trim, go_lower_trim_dot};
 use crate::wildcard_index::WildcardIndex;
 
 pub struct Snapshot {
@@ -87,7 +87,7 @@ impl Snapshot {
         };
 
         for pattern in request.strings(&request.disabled_rules) {
-            let pattern = go_lower_trim(pattern);
+            let pattern = go_lower_trim_dot(pattern);
             if !pattern.is_empty() {
                 snapshot.disabled_rules.insert(pattern, ());
             }
@@ -462,7 +462,7 @@ fn collect_patterns<T>(
     wildcards: &mut Vec<Arc<WildcardMatcher>>,
 ) {
     for pattern in patterns {
-        let pattern = go_lower_trim(pattern);
+        let pattern = go_lower_trim_dot(pattern);
         if pattern.is_empty() {
             continue;
         }

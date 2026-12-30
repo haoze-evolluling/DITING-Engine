@@ -278,8 +278,8 @@ const MAX_LABEL_LEN: usize = 63;
 const MAX_NAME_LEN: usize = 255;
 
 pub fn build_query(domain: &str, qtype: u16) -> Result<Vec<u8>, String> {
-    let name_len = encoded_name_len(domain)?;
-    let name = domain.strip_suffix('.').unwrap_or(domain);
+    let name = normalized_query_name(domain)?;
+    let name_len = encoded_name_len(&name)?;
     let mut out: Vec<u8> = Vec::with_capacity(12 + name_len + 4);
     out.extend_from_slice(&random_id()?.to_be_bytes());
     out.extend_from_slice(&[0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
@@ -295,14 +295,26 @@ pub fn build_query(domain: &str, qtype: u16) -> Result<Vec<u8>, String> {
 
 /// Checks that a domain can be encoded as a DNS question name.
 pub fn validate_domain(domain: &str) -> Result<(), String> {
-    encoded_name_len(domain).map(|_| ())
+    let name = normalized_query_name(domain)?;
+    encoded_name_len(&name).map(|_| ())
 }
 
-fn encoded_name_len(domain: &str) -> Result<usize, String> {
+fn normalized_query_name(domain: &str) -> Result<String, String> {
     let name = domain.strip_suffix('.').unwrap_or(domain);
     if name.is_empty() {
         return Err("invalid domain: empty name".to_string());
     }
+    if name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return Err("invalid domain: empty label".to_string());
+    }
+    if name.contains('*') {
+        return Err("invalid domain: wildcard is not a hostname".to_string());
+    }
+    diting_name_core::clean_validated_name(name.as_bytes())
+        .ok_or_else(|| format!("invalid domain: {domain:?} is not a valid hostname"))
+}
+
+fn encoded_name_len(name: &str) -> Result<usize, String> {
     let mut length = 1;
     for label in name.split('.') {
         if label.is_empty() {

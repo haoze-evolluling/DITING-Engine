@@ -30,32 +30,38 @@ pub async fn forward(
     if cache.is_enabled() && !dns64_active {
         if let Some(hit) = cache.get(query) {
             if !hit.stale {
-                if let Some(reason) =
-                    engine.ip_rules_blocked(hit.resolved_ips.split(',').map(str::trim))
-                {
-                    return block(
-                        engine, query, domain, qtype, &reason, started, app_name, client,
-                    );
+                let extracted = diting_dns_core::message::extract(&hit.wire);
+                let rcode = extracted.as_ref().map(|value| value.rcode).unwrap_or(0);
+                let upstream_blocked = extracted.as_ref().is_some_and(|value| value.blocked);
+                if !upstream_blocked {
+                    if let Some(reason) =
+                        engine.ip_rules_blocked(hit.resolved_ips.split(',').map(str::trim))
+                    {
+                        return block(
+                            engine, query, domain, qtype, &reason, started, app_name, client,
+                        );
+                    }
+                    if let Some(reason) =
+                        blocked_chain(engine, &qnames, &hit.chain_targets, qtype, app_name)
+                    {
+                        return block(
+                            engine, query, domain, qtype, &reason, started, app_name, client,
+                        );
+                    }
+                    if rebinding_blocked(engine, hit.resolved_ips.split(',').map(str::trim)) {
+                        return block(
+                            engine,
+                            query,
+                            domain,
+                            qtype,
+                            "rebinding_protected",
+                            started,
+                            app_name,
+                            client,
+                        );
+                    }
                 }
-                if let Some(reason) =
-                    blocked_chain(engine, &qnames, &hit.chain_targets, qtype, app_name)
-                {
-                    return block(
-                        engine, query, domain, qtype, &reason, started, app_name, client,
-                    );
-                }
-                if rebinding_blocked(engine, hit.resolved_ips.split(',').map(str::trim)) {
-                    return block(
-                        engine,
-                        query,
-                        domain,
-                        qtype,
-                        "rebinding_protected",
-                        started,
-                        app_name,
-                        client,
-                    );
-                }
+                let resolved_ips = hit.resolved_ips;
                 let Some(response) = strip_ipv6_hints(engine, qtype, hit.wire) else {
                     return servfail(
                         engine,
@@ -68,49 +74,63 @@ pub async fn forward(
                         client,
                     );
                 };
-                engine.note_query(false);
-                engine.log_row(|| {
-                    row(domain, false, qtype, started, app_name, client)
-                        .resolved_ips(hit.resolved_ips.clone())
-                        .cached(true)
-                        .cache_hit("HIT")
-                        .upstream("cache")
-                        .rcode(rcode_text(
-                            diting_dns_core::message::extract(&response)
-                                .map(|extracted| extracted.rcode)
-                                .unwrap_or(0),
-                        ))
-                });
+                if upstream_blocked {
+                    engine.note_query(true);
+                    engine.log_row(|| {
+                        row(domain, true, qtype, started, app_name, client)
+                            .cached(true)
+                            .cache_hit("HIT")
+                            .upstream("cache")
+                            .blocked_by("upstream_dns".to_string())
+                            .rcode(rcode_text(rcode))
+                    });
+                } else {
+                    engine.note_query(false);
+                    engine.log_row(|| {
+                        row(domain, false, qtype, started, app_name, client)
+                            .resolved_ips(resolved_ips)
+                            .cached(true)
+                            .cache_hit("HIT")
+                            .upstream("cache")
+                            .rcode(rcode_text(rcode))
+                    });
+                }
                 return Some(with_client_id(response, query));
             }
 
             if cache.stale_fallback_enabled() {
-                if let Some(reason) =
-                    engine.ip_rules_blocked(hit.resolved_ips.split(',').map(str::trim))
-                {
-                    return block(
-                        engine, query, domain, qtype, &reason, started, app_name, client,
-                    );
+                let extracted = diting_dns_core::message::extract(&hit.wire);
+                let rcode = extracted.as_ref().map(|value| value.rcode).unwrap_or(0);
+                let upstream_blocked = extracted.as_ref().is_some_and(|value| value.blocked);
+                if !upstream_blocked {
+                    if let Some(reason) =
+                        engine.ip_rules_blocked(hit.resolved_ips.split(',').map(str::trim))
+                    {
+                        return block(
+                            engine, query, domain, qtype, &reason, started, app_name, client,
+                        );
+                    }
+                    if let Some(reason) =
+                        blocked_chain(engine, &qnames, &hit.chain_targets, qtype, app_name)
+                    {
+                        return block(
+                            engine, query, domain, qtype, &reason, started, app_name, client,
+                        );
+                    }
+                    if rebinding_blocked(engine, hit.resolved_ips.split(',').map(str::trim)) {
+                        return block(
+                            engine,
+                            query,
+                            domain,
+                            qtype,
+                            "rebinding_protected",
+                            started,
+                            app_name,
+                            client,
+                        );
+                    }
                 }
-                if let Some(reason) =
-                    blocked_chain(engine, &qnames, &hit.chain_targets, qtype, app_name)
-                {
-                    return block(
-                        engine, query, domain, qtype, &reason, started, app_name, client,
-                    );
-                }
-                if rebinding_blocked(engine, hit.resolved_ips.split(',').map(str::trim)) {
-                    return block(
-                        engine,
-                        query,
-                        domain,
-                        qtype,
-                        "rebinding_protected",
-                        started,
-                        app_name,
-                        client,
-                    );
-                }
+                let resolved_ips = hit.resolved_ips;
                 let Some(response) = strip_ipv6_hints(engine, qtype, hit.wire) else {
                     return servfail(
                         engine,
@@ -123,19 +143,27 @@ pub async fn forward(
                         client,
                     );
                 };
-                engine.note_query(false);
-                engine.log_row(|| {
-                    row(domain, false, qtype, started, app_name, client)
-                        .resolved_ips(hit.resolved_ips.clone())
-                        .cached(true)
-                        .cache_hit("STALE")
-                        .upstream("cache")
-                        .rcode(rcode_text(
-                            diting_dns_core::message::extract(&response)
-                                .map(|extracted| extracted.rcode)
-                                .unwrap_or(0),
-                        ))
-                });
+                if upstream_blocked {
+                    engine.note_query(true);
+                    engine.log_row(|| {
+                        row(domain, true, qtype, started, app_name, client)
+                            .cached(true)
+                            .cache_hit("STALE")
+                            .upstream("cache")
+                            .blocked_by("upstream_dns".to_string())
+                            .rcode(rcode_text(rcode))
+                    });
+                } else {
+                    engine.note_query(false);
+                    engine.log_row(|| {
+                        row(domain, false, qtype, started, app_name, client)
+                            .resolved_ips(resolved_ips)
+                            .cached(true)
+                            .cache_hit("STALE")
+                            .upstream("cache")
+                            .rcode(rcode_text(rcode))
+                    });
+                }
                 if cache.begin_stale_refresh(query) {
                     let shared = Arc::clone(engine);
                     let query = query.to_vec();
@@ -381,7 +409,7 @@ impl Drop for RefreshClaim {
 mod tests {
     use super::*;
     use diting_dns_wire::build::{MessageBuilder, RData, ResourceRecord, SvcParam, SvcbRData};
-    use diting_dns_wire::{CLASS_IN, TYPE_HTTPS};
+    use diting_dns_wire::{CLASS_IN, TYPE_A, TYPE_HTTPS};
 
     fn https_response() -> Vec<u8> {
         let query = MessageBuilder::query("example.com", TYPE_HTTPS, CLASS_IN)
@@ -533,5 +561,44 @@ mod tests {
             strip_ipv6_hints(&engine, TYPE_HTTPS, response).is_none(),
             "a response that cannot be parsed must not leak ipv6hint"
         );
+    }
+
+    #[test]
+    fn cached_upstream_sinkholes_keep_the_blocked_classification() {
+        let engine = Arc::new(Engine::new());
+        engine
+            .cache()
+            .apply_policy(diting_dns_cache_core::policy::Config {
+                enabled: true,
+                mode: diting_dns_cache_core::policy::TtlMode::FollowDnsTtl,
+                ..Default::default()
+            });
+        let query = MessageBuilder::query("sinkhole.example", TYPE_A, CLASS_IN)
+            .finish()
+            .expect("query");
+        let response = MessageBuilder::reply_to(&query)
+            .expect("reply")
+            .push_answer(ResourceRecord::new(
+                "sinkhole.example",
+                TYPE_A,
+                CLASS_IN,
+                60,
+                RData::A(std::net::Ipv4Addr::new(0, 0, 0, 0)),
+            ))
+            .finish()
+            .expect("response");
+        assert!(engine.cache().put(&query, &response), "cache entry");
+
+        let reply = engine
+            .block_on(crate::dns::serve_for_app(&engine, &query, "test"))
+            .expect("cache hit answers");
+        assert_eq!(engine.total_queries(), 1);
+        assert_eq!(
+            engine.blocked_queries(),
+            1,
+            "the cached sinkhole stays blocked"
+        );
+        assert_eq!(reply[3] & 0x0f, 0, "NOERROR");
+        assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 1, "answer kept");
     }
 }

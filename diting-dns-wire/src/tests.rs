@@ -457,6 +457,30 @@ fn response_meta_rejects_malformed_wire() {
 }
 
 #[test]
+fn response_meta_rejects_declared_records_missing_from_the_wire() {
+    let full = response(
+        0x8180,
+        &[a_record("query.example.", 300, [1, 2, 3, 4])],
+        &[],
+        &[],
+    );
+    let record_len = a_record("query.example.", 300, [1, 2, 3, 4]).len();
+    assert_eq!(parse_response(&full[..full.len() - record_len]), None);
+
+    let mut missing_authority = full.clone();
+    missing_authority[8..10].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(parse_response(&missing_authority), None);
+
+    let mut missing_additional = full.clone();
+    missing_additional[10..12].copy_from_slice(&1u16.to_be_bytes());
+    assert_eq!(parse_response(&missing_additional), None);
+
+    let mut trailing = full;
+    trailing.extend_from_slice(&[0xde, 0xad]);
+    assert_eq!(parse_response(&trailing), None);
+}
+
+#[test]
 fn patch_response_replaces_id_and_ttls() {
     let answers = [a_record("query.example.", 300, [1, 2, 3, 4])];
     let wire = response(0x8180, &answers, &[], &[]);

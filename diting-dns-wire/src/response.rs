@@ -100,9 +100,6 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
     let mut aliases: Vec<AliasTarget> = Vec::new();
 
     for index in 0..answer_count + authority_count + additional_count {
-        if offset == wire.len() {
-            break;
-        }
         let (owner, header) = read_name(wire, offset, wire.len())?;
         if header + RECORD_HEADER_LEN > wire.len() {
             return None;
@@ -142,6 +139,9 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
         }
         collect_alias_target(wire, &owner, record.rrtype, rdata, rdata_end, &mut aliases);
         offset = rdata_end;
+    }
+    if offset != wire.len() {
+        return None;
     }
     meta.answer_count = parsed_answers as u16;
     // Cache hits judge chain targets without re-reading the wire, so
