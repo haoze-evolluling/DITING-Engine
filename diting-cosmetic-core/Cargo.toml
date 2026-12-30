@@ -1,6 +1,6 @@
 [package]
 name = "diting-cosmetic-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Cosmetic ad-blocking HTML injection kernel for the Android tunnel engine"
 publish = false

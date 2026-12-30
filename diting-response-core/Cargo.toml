@@ -1,6 +1,6 @@
 [package]
 name = "diting-response-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Response-side CNAME/HTTPS alias-chain recheck planner: bounded (depth <= 8) unique target extraction with cycle detection, so a deep alias chain cannot bypass blocking (R8 / K8)"
 publish = false

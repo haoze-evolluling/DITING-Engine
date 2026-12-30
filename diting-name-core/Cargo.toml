@@ -1,6 +1,6 @@
 [package]
 name = "diting-name-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Hostname normalization and punycode shared by the DNS and sniffer parsers"
 publish = false

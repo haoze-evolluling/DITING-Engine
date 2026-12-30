@@ -1,6 +1,6 @@
 [package]
 name = "diting-engine-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "Platform-neutral resolver, config, logging and egress core shared by the Android engine and the desktop service"
 publish = false

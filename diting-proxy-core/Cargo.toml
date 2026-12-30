@@ -1,6 +1,6 @@
 [package]
 name = "diting-proxy-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
 description = "SOCKS5 / HTTP CONNECT outbound-proxy codec and config normalization for the Android tunnel engine"
 publish = false
