@@ -56,6 +56,8 @@ impl Engine {
         }
     }
 
+    /// Blocks UDP/443 (QUIC) for every UID so clients fall back to TCP,
+    /// where SNI/Host filtering and MITM apply.
     pub fn set_filter_http3(&self, enabled: bool) {
         self.quic_drop.store(enabled, Ordering::Release);
     }

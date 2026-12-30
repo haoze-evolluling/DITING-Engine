@@ -96,6 +96,22 @@ fn tri_state_distinguishes_incomplete_from_no_sni() {
 }
 
 #[test]
+fn a_partial_client_hello_still_exposes_a_complete_sni() {
+    let mut extensions = sni_extension(b"blocked.example");
+    extensions.extend_from_slice(&[0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, b'h', b'2']);
+    let hello = client_hello(&extensions);
+    for cut in (hello.len() - 7)..hello.len() {
+        let (candidates, state) = parse_tls_server_names_state(&hello[..cut]);
+        assert_eq!(state, SniState::NeedMore, "cut {cut}");
+        assert_eq!(candidates.first, "blocked.example", "cut {cut}");
+    }
+    // A truncated SNI extension itself stays unjudged.
+    let (candidates, state) = parse_tls_server_names_state(&hello[..hello.len() - 16]);
+    assert_eq!(state, SniState::NeedMore);
+    assert!(candidates.is_empty());
+}
+
+#[test]
 fn normalizes_wildcards_ports_and_trailing_dots() {
     let cases: &[(&[u8], &str)] = &[
         (b"Ads.Example.COM.", "ads.example.com"),

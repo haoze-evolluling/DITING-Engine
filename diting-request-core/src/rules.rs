@@ -43,11 +43,11 @@ pub fn normalize(kind: &str, pattern: &str) -> Option<Rule> {
         return None;
     }
     let (scope, pattern) = if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        (MatchScope::Url, lowered)
+        (MatchScope::Url, normalize_url_pattern(&lowered))
     } else if lowered.starts_with('/') {
         (MatchScope::Path, lowered)
     } else {
-        (MatchScope::HostPath, lowered)
+        (MatchScope::HostPath, normalize_host_path_pattern(&lowered))
     };
     if pattern.is_empty() {
         return None;
@@ -57,6 +57,50 @@ pub fn normalize(kind: &str, pattern: &str) -> Option<Rule> {
         pattern,
         scope,
     })
+}
+
+fn strip_trailing_dot(host: &str) -> &str {
+    host.strip_suffix('.').unwrap_or(host)
+}
+
+fn normalize_authority_pattern(authority: &str) -> String {
+    if authority.starts_with('[') {
+        return authority.to_string();
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if !host.contains(':') && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let stripped = strip_trailing_dot(host);
+            if stripped.len() != host.len() {
+                return format!("{stripped}:{port}");
+            }
+        }
+        return authority.to_string();
+    }
+    strip_trailing_dot(authority).to_string()
+}
+
+fn normalize_url_pattern(pattern: &str) -> String {
+    let Some((scheme, rest)) = pattern.split_once("://") else {
+        return pattern.to_string();
+    };
+    let (authority, suffix) = match rest.find('/') {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
+    };
+    format!(
+        "{scheme}://{}{suffix}",
+        normalize_authority_pattern(authority)
+    )
+}
+
+fn normalize_host_path_pattern(pattern: &str) -> String {
+    match pattern.split_once('/') {
+        Some((authority, rest)) => {
+            format!("{}/{rest}", normalize_authority_pattern(authority))
+        }
+        None => normalize_authority_pattern(pattern),
+    }
 }
 
 pub fn normalize_all(rules: &[(String, String)]) -> Vec<Rule> {

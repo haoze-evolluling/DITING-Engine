@@ -201,6 +201,7 @@ async fn proxy_connect_line(hostname: Option<&str>, mapped: Option<(&str, &str)>
         context: &context,
         cancel: &cancel,
         limits: &limits,
+        protocol: Protocol::Https,
     };
     tokio::time::timeout(
         std::time::Duration::from_secs(5),

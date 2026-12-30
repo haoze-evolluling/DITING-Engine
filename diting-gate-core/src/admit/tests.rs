@@ -58,6 +58,16 @@ fn full_udp_order() {
 }
 
 #[test]
+fn quic_drop_blocks_udp_443_without_mitm_uid_selection() {
+    let mut flow = input(443, &PUBLIC);
+    flow.quic_drop = true;
+    flow.quic_uid_selected = false;
+    let decision = admit(MODE_FULL_UDP, &flow);
+    assert_eq!(decision.action, ACTION_BLOCK_QUIC);
+    assert!(decision.log_connection);
+}
+
+#[test]
 fn full_tcp_order() {
     let mut flow = input(853, &PUBLIC);
     flow.uid_blocked = true;

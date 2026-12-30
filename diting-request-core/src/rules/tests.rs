@@ -10,6 +10,18 @@ fn patterns_are_trimmed_and_lowered() {
 }
 
 #[test]
+fn trailing_dots_in_pattern_hosts_are_normalized() {
+    let rule = normalize("block", "https://Ads.Example./Spy").expect("kept");
+    assert_eq!(rule.pattern, "https://ads.example/spy");
+    let rule = normalize("block", "ads.example./path").expect("kept");
+    assert_eq!(rule.pattern, "ads.example/path");
+    let rule = normalize("block", "https://ads.example.:8443/p").expect("kept");
+    assert_eq!(rule.pattern, "https://ads.example:8443/p");
+    let rule = normalize("block", "*.ads.example./a*b").expect("kept");
+    assert_eq!(rule.pattern, "*.ads.example/a*b");
+}
+
+#[test]
 fn the_kind_is_compared_exactly() {
     for kind in ["", "deny", "BLOCK", "block ", " Block"] {
         assert!(normalize(kind, "https://ads.example/x").is_none(), "{kind}");

@@ -346,7 +346,8 @@ pub fn parse_tls_server_names_state(data: &[u8]) -> (Candidates, SniState) {
                 return (Candidates::new(), SniState::None);
             }
             if data.len() - 5 < len {
-                return (Candidates::new(), SniState::NeedMore);
+                handshake.extend_from_slice(&data[5..]);
+                return (partial_candidates(&handshake), SniState::NeedMore);
             }
             data = &data[5 + len..];
             continue;
@@ -359,7 +360,8 @@ pub fn parse_tls_server_names_state(data: &[u8]) -> (Candidates, SniState) {
             return (Candidates::new(), SniState::None);
         }
         if data.len() - 5 < len {
-            return (Candidates::new(), SniState::NeedMore);
+            handshake.extend_from_slice(&data[5..]);
+            return (partial_candidates(&handshake), SniState::NeedMore);
         }
         handshake.extend_from_slice(&data[5..5 + len]);
         data = &data[5 + len..];
@@ -377,7 +379,7 @@ pub fn parse_tls_server_names_state(data: &[u8]) -> (Candidates, SniState) {
             }
         }
         if data.is_empty() {
-            return (Candidates::new(), SniState::NeedMore);
+            return (partial_candidates(&handshake), SniState::NeedMore);
         }
     }
     if handshake.len() < 4 {
@@ -386,9 +388,20 @@ pub fn parse_tls_server_names_state(data: &[u8]) -> (Candidates, SniState) {
     let total =
         4 + ((handshake[1] as usize) << 16 | (handshake[2] as usize) << 8 | handshake[3] as usize);
     if handshake.len() < total {
-        return (Candidates::new(), SniState::NeedMore);
+        return (partial_candidates(&handshake), SniState::NeedMore);
     }
     parse_client_hello_candidates(&handshake[..total])
+}
+
+/// Best-effort candidate extraction from a handshake prefix that is still
+/// waiting for the rest of the ClientHello. The caller keeps the `NeedMore`
+/// state, but a complete SNI extension already present in the prefix must
+/// still be visible to policy checks instead of being replayed unjudged.
+fn partial_candidates(handshake: &[u8]) -> Candidates {
+    if handshake.len() < 4 || handshake[0] != 0x01 {
+        return Candidates::new();
+    }
+    parse_client_hello_candidates(handshake).0
 }
 
 /// Parses a complete ClientHello handshake message into candidates.

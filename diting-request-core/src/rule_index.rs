@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 
-use diting_go_compat::text::{go_lower, go_trim_space};
+use diting_go_compat::netaddr::join_host_port_text;
+use diting_go_compat::text::{go_lower, go_trim_space, normalize_domain};
 
 use crate::match_rule::Decision;
 use crate::rules::{pattern_matches, MatchScope, Rule};
@@ -126,21 +127,23 @@ impl RuleIndex {
     pub fn decide(&self, scheme: &str, host: &str, path: &str) -> Decision {
         let lowered = go_lower(go_trim_space(host));
         let parsed = split_host_port_ref(lowered.as_ref());
-        let stripped = match parsed {
-            Some((parsed_host, port))
-                if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") =>
-            {
-                Some(parsed_host)
+        let (folded, domain_host) = match parsed {
+            Some((parsed_host, port)) => {
+                let normalized = normalize_domain(parsed_host);
+                let domain_host = normalized.as_ref().to_string();
+                let folded =
+                    if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+                        normalized
+                    } else {
+                        Cow::Owned(join_host_port_text(normalized.as_ref(), port))
+                    };
+                (folded, domain_host)
             }
-            _ => None,
-        };
-        let domain_host = match stripped.or_else(|| parsed.map(|(parsed_host, _)| parsed_host)) {
-            Some(parsed_host) => parsed_host.to_string(),
-            None => lowered.to_string(),
-        };
-        let folded: Cow<'_, str> = match stripped {
-            Some(parsed_host) => Cow::Owned(parsed_host.to_string()),
-            None => lowered,
+            None => {
+                let normalized = normalize_domain(lowered.as_ref());
+                let domain_host = normalized.as_ref().to_string();
+                (normalized, domain_host)
+            }
         };
 
         let path = if path.is_empty() { "/" } else { path };
@@ -326,6 +329,9 @@ mod tests {
             ("https", "other.test", ""),
             ("https", "a.test:8443", "/x"),
             ("https", "[::1]:443", "/x"),
+            ("https", "ads.test.", "/track"),
+            ("http", "ads.test.:80", "/track"),
+            ("https", "a.test.:8443", "/x"),
         ];
         assert_same(&rules, &cases);
         assert_same(&[], &cases);
@@ -339,6 +345,26 @@ mod tests {
         let index = RuleIndex::new(&rules);
         assert_eq!(index.decide("https", "x.ads.test", "/a/b.js"), subdomain);
         assert_eq!(index.decide("https", "any.test", "/pixel.gif"), keyword);
+    }
+
+    #[test]
+    fn trailing_dot_hosts_match_indexed_rules() {
+        let rules = rules(&[
+            ("block", "https://ads.test/spy"),
+            ("block", "ads.test./track"),
+            ("block", "https://port.test.:8443/p"),
+        ]);
+        let index = RuleIndex::new(&rules);
+        for (scheme, host, path) in [
+            ("https", "ads.test.", "/spy"),
+            ("https", "ads.test.:443", "/spy"),
+            ("https", "ads.test.", "/track"),
+            ("https", "port.test.:8443", "/p"),
+        ] {
+            let linear = decide(&rules, scheme, host, path);
+            assert!(linear.matched && linear.blocked, "{scheme} {host} {path}");
+            assert_eq!(index.decide(scheme, host, path), linear);
+        }
     }
 
     #[test]

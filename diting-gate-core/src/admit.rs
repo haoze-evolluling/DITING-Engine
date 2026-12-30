@@ -83,7 +83,7 @@ fn full_udp(input: &FlowInput) -> Decision {
     if !input.app_allowlist_allowed {
         return Decision::new(ACTION_BLOCK_APP_ALLOWLIST, false);
     }
-    if input.quic_drop && input.port == PORT_HTTPS && input.quic_uid_selected {
+    if input.quic_drop && input.port == PORT_HTTPS {
         return Decision::new(ACTION_BLOCK_QUIC, true);
     }
     Decision::new(ACTION_RELAY, true)

@@ -8,6 +8,7 @@ pub mod inject;
 pub mod limits;
 pub mod local;
 pub mod privacy;
+mod relay_peek;
 pub mod scriptlets;
 pub mod session;
 pub mod settings;

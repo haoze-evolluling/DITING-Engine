@@ -1,5 +1,5 @@
-use diting_go_compat::netaddr::split_host_port;
-use diting_go_compat::text::{go_lower, go_trim_space};
+use diting_go_compat::netaddr::{join_host_port_text, split_host_port};
+use diting_go_compat::text::{go_lower, go_trim_space, normalize_domain};
 
 use crate::rules::Rule;
 
@@ -12,12 +12,23 @@ pub struct Decision {
 }
 
 pub fn decide(rules: &[Rule], scheme: &str, host: &str, path: &str) -> Decision {
-    let mut folded = go_lower(go_trim_space(host)).into_owned();
-    if let Ok((parsed_host, port)) = split_host_port(&folded) {
-        if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-            folded = parsed_host.to_string();
+    let lowered = go_lower(go_trim_space(host)).into_owned();
+    let (folded, domain_host) = match split_host_port(&lowered) {
+        Ok((parsed_host, port)) => {
+            let normalized = normalize_domain(parsed_host).into_owned();
+            let folded =
+                if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+                    normalized.clone()
+                } else {
+                    join_host_port_text(&normalized, port)
+                };
+            (folded, normalized)
         }
-    }
+        Err(_) => {
+            let normalized = normalize_domain(&lowered).into_owned();
+            (normalized.clone(), normalized)
+        }
+    };
 
     let path = if path.is_empty() { "/" } else { path };
     let url = go_lower(&format!("{scheme}://{folded}{path}")).into_owned();
@@ -42,11 +53,6 @@ pub fn decide(rules: &[Rule], scheme: &str, host: &str, path: &str) -> Decision 
             best_allow = rule.allow;
         }
     }
-
-    let domain_host = match split_host_port(&folded) {
-        Ok((parsed_host, _port)) => parsed_host.to_string(),
-        Err(_) => folded,
-    };
 
     match best {
         Some((_, index)) => Decision {
@@ -112,5 +118,20 @@ mod tests {
         let parsed = rules(&[("block", "https://ads.test/p")]);
         assert!(decide(&parsed, "https", "ads.test", "/p").blocked);
         assert!(!decide(&parsed, "http", "ads.test", "/p").matched);
+    }
+
+    #[test]
+    fn trailing_dots_on_the_host_are_normalized() {
+        let parsed = rules(&[("block", "https://ads.test/spy")]);
+        let decision = decide(&parsed, "https", "ads.test.", "/spy");
+        assert!(decision.matched && decision.blocked);
+        assert_eq!(decision.domain_host, "ads.test");
+        let decision = decide(&parsed, "https", "ads.test.:443", "/spy");
+        assert!(decision.matched && decision.blocked);
+        assert_eq!(decision.domain_host, "ads.test");
+        let host_path = rules(&[("block", "ads.test/track")]);
+        assert!(decide(&host_path, "https", "ads.test.", "/track").blocked);
+        let normalized = decide(&[], "https", "a.example.", "/x");
+        assert_eq!(normalized.domain_host, "a.example");
     }
 }

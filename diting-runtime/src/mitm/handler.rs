@@ -9,6 +9,7 @@ use crate::mitm::filter;
 use crate::mitm::http::{Protocol, Relay};
 use crate::mitm::limits::{MitmLimits, SessionPermit};
 use crate::mitm::local::{self, LocalMode, LocalTimeouts};
+use crate::mitm::relay_peek::RelayPeek;
 use crate::mitm::session::{DialError, Dialed, UpstreamDialer};
 use crate::mitm::settings::{ALPN_H2, ALPN_HTTP1};
 use crate::mitm::stream::ClientStream;
@@ -70,14 +71,6 @@ pub async fn handle_tcp_cancellable(
     let limits = settings.limits.clone();
     let enabled_alpn = Arc::clone(&settings.enabled_alpn);
     let cancel = Cancel::from_flow(cancel_rx).with_mitm(mitm.subscribe_close());
-    let peek = RelayPeek {
-        engine: &engine,
-        counters: &counters,
-        flow,
-        context: &context,
-        cancel: &cancel,
-        limits: &limits,
-    };
     let mut stream = ClientStream::new(
         Arc::clone(&engine),
         Arc::clone(&events),
@@ -126,10 +119,68 @@ pub async fn handle_tcp_cancellable(
         Kind::Tls => Protocol::Https,
         Kind::Http => Protocol::Http,
         Kind::Unknown => {
+            let peek = RelayPeek {
+                engine: &engine,
+                counters: &counters,
+                flow,
+                context: &context,
+                cancel: &cancel,
+                limits: &limits,
+                protocol: Protocol::Http,
+            };
             peek.run(known_hostname, stream).await;
             return;
         }
     };
+    let peek = RelayPeek {
+        engine: &engine,
+        counters: &counters,
+        flow,
+        context: &context,
+        cancel: &cancel,
+        limits: &limits,
+        protocol,
+    };
+
+    // A ClientHello or request may carry several names (duplicate
+    // server_name entries / multiple host_name labels are illegal, but
+    // stacks disagree on which one they route by). Every candidate is
+    // judged; with ECH only outer public names are visible, so those never
+    // trip a block rule (they are shared by many sites).
+    let mut candidate_names: Vec<String> = sniffed
+        .candidates
+        .iter()
+        .map(|name| hostname_for(name.as_bytes(), key))
+        .filter(|name| !name.is_empty())
+        .collect();
+    if candidate_names.is_empty() && !hostname.is_empty() {
+        candidate_names.push(hostname.clone());
+    }
+    let judge_names: Vec<&str> = if sniffed.ech {
+        candidate_names
+            .iter()
+            .filter(|name| !diting_sniffer_core::is_ech_public_name(name))
+            .map(String::as_str)
+            .collect()
+    } else {
+        candidate_names.iter().map(String::as_str).collect()
+    };
+
+    // Judge every name before any passthrough decision (ALPN fallback,
+    // bypass/sensitive hosts, local handlers, session limit): a blocked
+    // host must never be replayed raw.
+    if protocol.is_https()
+        && block_if_blocked(
+            &engine,
+            &mitm,
+            &context.app,
+            protocol,
+            &judge_names,
+            &mut stream,
+        )
+    {
+        return;
+    }
 
     let client_alpn = if protocol.is_https() {
         let (protocols, rule) = match client_alpn_protocols(&peeked, &enabled_alpn) {
@@ -161,29 +212,6 @@ pub async fn handle_tcp_cancellable(
         return;
     }
 
-    // A ClientHello may carry several names (duplicate server_name
-    // entries / multiple host_name labels are illegal, but stacks
-    // disagree on which one they route by). Every candidate is judged;
-    // with ECH only outer public names are visible, so those never trip
-    // a block rule (they are shared by many sites).
-    let mut candidate_names: Vec<String> = sniffed
-        .candidates
-        .iter()
-        .map(|name| hostname_for(name.as_bytes(), key))
-        .filter(|name| !name.is_empty())
-        .collect();
-    if candidate_names.is_empty() {
-        candidate_names.push(hostname.clone());
-    }
-    let judge_names: Vec<&String> = if sniffed.ech {
-        candidate_names
-            .iter()
-            .filter(|name| !diting_sniffer_core::is_ech_public_name(name))
-            .collect()
-    } else {
-        candidate_names.iter().collect()
-    };
-
     let target_port = netstack::socket_addr(key.local).port();
     let allowed = if protocol.is_https() {
         candidate_names.iter().all(|name| {
@@ -191,10 +219,22 @@ pub async fn handle_tcp_cancellable(
                 .allows_interception_sniffed_at(name, target_port, now_ms())
         })
     } else {
-        mitm.filter()
-            .allows_interception_at(&hostname, target_port, now_ms())
+        candidate_names.iter().all(|name| {
+            mitm.filter()
+                .allows_interception_at(name, target_port, now_ms())
+        })
     };
     if !allowed {
+        if block_if_blocked(
+            &engine,
+            &mitm,
+            &context.app,
+            protocol,
+            &judge_names,
+            &mut stream,
+        ) {
+            return;
+        }
         log_http(
             &engine,
             &mitm,
@@ -221,6 +261,16 @@ pub async fn handle_tcp_cancellable(
         })
     };
     if let Some(mode) = local_mode {
+        if block_if_blocked(
+            &engine,
+            &mitm,
+            &context.app,
+            protocol,
+            &judge_names,
+            &mut stream,
+        ) {
+            return;
+        }
         let Some(_session_permit) = mitm.try_enter_session(limits.max_sessions) else {
             log_http(
                 &engine,
@@ -248,29 +298,17 @@ pub async fn handle_tcp_cancellable(
         return;
     }
 
-    if protocol.is_https() {
-        // Judge every name the client advertised, not only the first:
-        // duplicate server_name entries are illegal, but a stack that
-        // routes by the second one must still hit the block rule.
-        let blocked = judge_names.iter().find_map(|name| {
-            blocked_reason(&engine, name, &context.app).map(|reason| (name, reason))
-        });
-        if let Some((name, reason)) = blocked {
-            log_http(
-                &engine,
-                &mitm,
-                &context.app,
-                name,
-                protocol.name(),
-                "blocked",
-                &reason,
-            );
-            stream.close_write();
+    let Some(session_permit) = mitm.try_enter_session(limits.max_sessions) else {
+        if block_if_blocked(
+            &engine,
+            &mitm,
+            &context.app,
+            protocol,
+            &judge_names,
+            &mut stream,
+        ) {
             return;
         }
-    }
-
-    let Some(session_permit) = mitm.try_enter_session(limits.max_sessions) else {
         log_http(
             &engine,
             &mitm,
@@ -535,6 +573,7 @@ async fn intercept_tls(
         context: &context,
         cancel,
         limits,
+        protocol: Protocol::Https,
     };
     let client_offers_h2 = client_alpn.iter().any(|protocol| protocol == ALPN_H2);
     let upstream_alpn = if client_offers_h2 {
@@ -824,7 +863,7 @@ async fn serve_local(
     }
 }
 
-async fn dial_upstream(
+pub(crate) async fn dial_upstream(
     engine: &Arc<Engine>,
     counters: &Arc<TunnelCounters>,
     key: TcpKey,
@@ -858,77 +897,8 @@ async fn dial_upstream(
     }
 }
 
-#[derive(Clone, Copy)]
-struct RelayPeek<'a> {
-    engine: &'a Arc<Engine>,
-    counters: &'a Arc<TunnelCounters>,
-    flow: FlowKey,
-    context: &'a FlowContext,
-    cancel: &'a Cancel,
-    limits: &'a MitmLimits,
-}
-
-impl RelayPeek<'_> {
-    async fn run(self, hostname: Option<&str>, stream: ClientStream) {
-        let RelayPeek {
-            engine,
-            counters,
-            flow,
-            context,
-            cancel,
-            limits,
-        } = self;
-        let key = flow.key;
-        let abort_handle = stream.abort_handle();
-        let route = engine.outbound().route_for(context.uid);
-        let upstream = tokio::select! {
-            _ = wait_cancelled(cancel) => {
-                abort_handle.abort();
-                return;
-            }
-            upstream = dial_upstream(
-                engine,
-                counters,
-                key,
-                context.uid,
-                route,
-                hostname,
-                limits.upstream_connect_timeout(),
-            ) => upstream,
-        };
-        let upstream = match upstream {
-            Ok(upstream) => upstream,
-            Err(_) => {
-                abort_handle.abort();
-                return;
-            }
-        };
-        let (mut upstream_read, mut upstream_write) = upstream.into_split();
-        let (mut client_read, mut client_write) = tokio::io::split(stream);
-        let upstream_leg = async {
-            let copied = tokio::io::copy(&mut client_read, &mut upstream_write).await;
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut upstream_write).await;
-            copied.is_ok()
-        };
-        let client_leg = async {
-            let copied = tokio::io::copy(&mut upstream_read, &mut client_write).await;
-            let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_write).await;
-            copied.is_ok()
-        };
-        let forwarded = tokio::select! {
-            _ = wait_cancelled(cancel) => {
-                abort_handle.abort();
-                return;
-            }
-            (forwarded, _) = async { tokio::join!(upstream_leg, client_leg) } => forwarded,
-        };
-        let _ = forwarded;
-        abort_handle.close_write();
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
-fn log_http(
+pub(crate) fn log_http(
     engine: &Arc<Engine>,
     mitm: &Arc<Mitm>,
     package: &str,
@@ -973,7 +943,41 @@ fn rewrite_target(engine: &Engine, host: &str) -> Option<String> {
     (!entry.cname.is_empty()).then_some(entry.cname)
 }
 
-fn blocked_reason(engine: &Engine, host: &str, package: &str) -> Option<String> {
+fn blocked_candidate<'a>(
+    engine: &Engine,
+    names: &[&'a str],
+    package: &str,
+) -> Option<(&'a str, String)> {
+    names
+        .iter()
+        .find_map(|name| blocked_reason(engine, name, package).map(|reason| (*name, reason)))
+}
+
+fn block_if_blocked(
+    engine: &Arc<Engine>,
+    mitm: &Arc<Mitm>,
+    package: &str,
+    protocol: Protocol,
+    names: &[&str],
+    stream: &mut ClientStream,
+) -> bool {
+    let Some((name, reason)) = blocked_candidate(engine, names, package) else {
+        return false;
+    };
+    log_http(
+        engine,
+        mitm,
+        package,
+        name,
+        protocol.name(),
+        "blocked",
+        &reason,
+    );
+    stream.close_write();
+    true
+}
+
+pub(crate) fn blocked_reason(engine: &Engine, host: &str, package: &str) -> Option<String> {
     let reason = crate::mitm::http::domain_blocked(engine, host, package)?;
     Some(if reason.is_empty() {
         "https_domain_rule".to_string()
