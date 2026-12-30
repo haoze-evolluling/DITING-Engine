@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use diting_cosmetic_core::host::normalize_host;
 use http::uri::PathAndQuery;
 use http::Uri;
@@ -11,12 +13,13 @@ pub struct RemoveParamRule {
 
 #[derive(Debug, Default)]
 pub struct RemoveParamStore {
-    rules: Vec<CompiledRule>,
+    wildcard: Vec<CompiledRule>,
+    by_host: HashMap<String, Vec<CompiledRule>>,
 }
 
 #[derive(Debug)]
 struct CompiledRule {
-    pattern: String,
+    path_prefix: Option<String>,
     matcher: ParamMatcher,
 }
 
@@ -43,7 +46,8 @@ impl RemoveParamStore {
         }
         let raw: Vec<RawRule> = serde_json::from_str(payload)
             .map_err(|error| format!("SetRemoveParamRules: invalid JSON: {error}"))?;
-        let mut rules = Vec::new();
+        let mut wildcard = Vec::new();
+        let mut by_host: HashMap<String, Vec<CompiledRule>> = HashMap::new();
         for rule in raw {
             let pattern = normalize_pattern(&rule.pattern);
             if pattern.is_empty() || pattern.starts_with('~') {
@@ -62,28 +66,40 @@ impl RemoveParamStore {
             } else {
                 ParamMatcher::Exact(param)
             };
-            rules.push(CompiledRule { pattern, matcher });
+            if pattern == "*" {
+                wildcard.push(CompiledRule {
+                    path_prefix: None,
+                    matcher,
+                });
+                continue;
+            }
+            let (pattern_host, path_prefix) = match pattern.split_once('/') {
+                Some((host, rest)) => (host, Some(format!("/{rest}"))),
+                None => (pattern.as_str(), None),
+            };
+            by_host
+                .entry(pattern_host.to_string())
+                .or_default()
+                .push(CompiledRule {
+                    path_prefix,
+                    matcher,
+                });
         }
-        Ok(RemoveParamStore { rules })
+        Ok(RemoveParamStore { wildcard, by_host })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.rules.is_empty()
+        self.wildcard.is_empty() && self.by_host.is_empty()
     }
 
     pub fn rewrite(&self, uri: &Uri, host: &str) -> Option<Uri> {
         let query = uri.query()?;
-        if query.is_empty() || self.rules.is_empty() {
+        if query.is_empty() || self.is_empty() {
             return None;
         }
         let host = normalize_host(host);
         let path = uri.path();
-        let applicable: Vec<&CompiledRule> = self
-            .rules
-            .iter()
-            .filter(|rule| pattern_matches(&rule.pattern, &host, path))
-            .collect();
-        if applicable.is_empty() {
+        if self.wildcard.is_empty() && !self.any_suffix_rules(&host, |rules| !rules.is_empty()) {
             return None;
         }
         let mut kept: Vec<&str> = Vec::new();
@@ -95,7 +111,7 @@ impl RemoveParamStore {
             let raw_key = pair.split_once('=').map_or(pair, |(key, _)| key);
             let decoded = decode_query_key(raw_key);
             let key = decoded.as_deref().unwrap_or(raw_key);
-            if applicable.iter().any(|rule| rule.matcher.matches(key)) {
+            if self.matches_key(&host, path, key) {
                 removed = true;
                 continue;
             }
@@ -112,6 +128,39 @@ impl RemoveParamStore {
         };
         rebuilt.path_and_query = Some(PathAndQuery::from_maybe_shared(path_and_query).ok()?);
         Uri::from_parts(rebuilt).ok()
+    }
+
+    fn matches_key(&self, host: &str, path: &str, key: &str) -> bool {
+        if self.wildcard.iter().any(|rule| rule.matcher.matches(key)) {
+            return true;
+        }
+        self.any_suffix_rules(host, |rules| {
+            rules.iter().any(|rule| {
+                rule.path_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| path.starts_with(prefix))
+                    && rule.matcher.matches(key)
+            })
+        })
+    }
+
+    fn any_suffix_rules(&self, host: &str, mut check: impl FnMut(&[CompiledRule]) -> bool) -> bool {
+        if host.is_empty() {
+            return false;
+        }
+        let mut remaining = host;
+        loop {
+            if let Some(rules) = self.by_host.get(remaining) {
+                if check(rules) {
+                    return true;
+                }
+            }
+            match remaining.find('.') {
+                None => return false,
+                Some(index) if index == remaining.len() - 1 => return false,
+                Some(index) => remaining = &remaining[index + 1..],
+            }
+        }
     }
 }
 
@@ -133,20 +182,6 @@ fn normalize_pattern(raw: &str) -> String {
         Some((host, rest)) => format!("{}/{rest}", normalize_host(host)),
         None => normalize_host(&lowered),
     }
-}
-
-fn host_matches(host: &str, pattern: &str) -> bool {
-    host == pattern || host.ends_with(&format!(".{pattern}"))
-}
-
-fn pattern_matches(pattern: &str, host: &str, path: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if let Some((pattern_host, pattern_path)) = pattern.split_once('/') {
-        return host_matches(host, pattern_host) && path.starts_with(&format!("/{pattern_path}"));
-    }
-    host_matches(host, pattern)
 }
 
 fn decode_query_key(key: &str) -> Option<String> {

@@ -183,6 +183,10 @@ mod tests {
             stale: true,
             wire: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
             is_negative: true,
+            rcode: 3,
+            blocked: false,
+            synthesized: false,
+            has_ipv6_hints: false,
             chain_targets: vec![ChainTarget {
                 domain: "chain.example".to_string(),
                 kind: ChainKind::Cname,

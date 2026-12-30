@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::host::normalize_host;
 
@@ -42,33 +42,32 @@ impl RuleSet {
 
 impl Rules {
     fn render(&self, host: &str) -> String {
-        let mut hide: HashSet<&str> = self.global_hide.iter().map(String::as_str).collect();
-        let mut exceptions: HashSet<&str> =
-            self.global_exception.iter().map(String::as_str).collect();
+        let mut hide: Vec<&str> = self.global_hide.iter().map(String::as_str).collect();
+        let mut exceptions: Vec<&str> = self.global_exception.iter().map(String::as_str).collect();
 
-        for domain in host_suffixes(host) {
-            let Some(entry) = self.domains.get(&domain) else {
-                continue;
+        let host = normalize_host(host);
+        for_each_host_suffix(&host, |domain| {
+            let Some(entry) = self.domains.get(domain) else {
+                return;
             };
             hide.extend(entry.hide.iter().map(String::as_str));
             exceptions.extend(entry.exception.iter().map(String::as_str));
-        }
-
-        let mut hidden: Vec<&str> = hide
-            .iter()
-            .copied()
-            .filter(|selector| !exceptions.contains(selector))
-            .collect();
-        hidden.sort_unstable();
-        let mut excepted: Vec<&str> = exceptions.into_iter().collect();
-        excepted.sort_unstable();
+        });
+        hide.sort_unstable();
+        hide.dedup();
+        exceptions.sort_unstable();
+        exceptions.dedup();
 
         let mut css = String::new();
-        for selector in hidden {
+        for selector in hide
+            .iter()
+            .copied()
+            .filter(|selector| exceptions.binary_search(selector).is_err())
+        {
             css.push_str(selector);
             css.push_str(" { display: none !important; }\n");
         }
-        for selector in excepted {
+        for selector in exceptions {
             css.push_str(selector);
             css.push_str(" { display: revert !important; }\n");
         }
@@ -76,22 +75,26 @@ impl Rules {
     }
 }
 
-pub fn host_suffixes(host: &str) -> Vec<String> {
-    let mut remaining = normalize_host(host);
-    if remaining.is_empty() {
-        return Vec::new();
+fn for_each_host_suffix(host: &str, mut visit: impl FnMut(&str)) {
+    if host.is_empty() {
+        return;
     }
-    let mut suffixes = vec![remaining.clone()];
+    let mut remaining = host;
     loop {
+        visit(remaining);
         match remaining.find('.') {
-            None => return suffixes,
-            Some(index) if index == remaining.len() - 1 => return suffixes,
-            Some(index) => {
-                remaining = remaining[index + 1..].to_string();
-                suffixes.push(remaining.clone());
-            }
+            None => return,
+            Some(index) if index == remaining.len() - 1 => return,
+            Some(index) => remaining = &remaining[index + 1..],
         }
     }
+}
+
+pub fn host_suffixes(host: &str) -> Vec<String> {
+    let normalized = normalize_host(host);
+    let mut suffixes = Vec::new();
+    for_each_host_suffix(&normalized, |suffix| suffixes.push(suffix.to_string()));
+    suffixes
 }
 
 #[cfg(test)]

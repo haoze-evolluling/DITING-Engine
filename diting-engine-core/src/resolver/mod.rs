@@ -8,7 +8,7 @@ pub mod schedule;
 mod system;
 pub mod trust;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -134,8 +134,15 @@ impl Resolver {
         let wants_dot = providers
             .iter()
             .any(|entry| entry.protocol == Protocol::Dot);
+        let doh_hosts = providers
+            .iter()
+            .filter(|entry| entry.protocol == Protocol::Doh)
+            .map(|entry| entry.host.as_str())
+            .collect::<HashSet<_>>()
+            .len();
         let dial = Dialer::new(deps.bootstrap, deps.protector).with_outbound(deps.outbound.clone());
-        let doh = wants_doh.then(|| doh::DohClient::new(Arc::clone(&trust), dial.clone()));
+        let doh =
+            wants_doh.then(|| doh::DohClient::new(Arc::clone(&trust), dial.clone(), doh_hosts));
         let dot = wants_dot.then(|| dot::DotClient::new(&trust));
 
         Self {

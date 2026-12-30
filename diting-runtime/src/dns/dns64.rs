@@ -22,10 +22,8 @@ pub async fn maybe_synthesize(
     }
 
     let a_query = crate::resolver::build_query(domain, TYPE_A).ok()?;
-    let (a_response, _shared, _provider) =
-        crate::dns::flight::resolve(engine, &a_query).await.ok()?;
-    let a_extract = extract(&a_response)?;
-    let v4 = first_ipv4(&a_extract.ips)?;
+    let a_ips = resolve_a_ips(engine, &a_query).await?;
+    let v4 = first_ipv4(&a_ips)?;
     let synthesized = Ipv6Addr::from(dns64.map(v4)).to_string();
 
     let wire =
@@ -33,7 +31,20 @@ pub async fn maybe_synthesize(
     Some((wire, synthesized))
 }
 
-fn has_valid_aaaa(dns64: &diting_dns64_core::Engine, ips: &[String]) -> bool {
+async fn resolve_a_ips(engine: &Arc<Engine>, a_query: &[u8]) -> Option<Vec<String>> {
+    if engine.cache().is_enabled() {
+        if let Some(hit) = engine.cache().get(a_query) {
+            if !hit.stale {
+                return Some(hit.ip_list);
+            }
+        }
+    }
+    let (a_response, _shared, _provider) =
+        crate::dns::flight::resolve(engine, a_query).await.ok()?;
+    extract(&a_response).map(|extracted| extracted.ips)
+}
+
+pub(super) fn has_valid_aaaa(dns64: &diting_dns64_core::Engine, ips: &[String]) -> bool {
     let parsed: Vec<Vec<u8>> = ips.iter().filter_map(|text| ip_bytes(text)).collect();
     let refs: Vec<&[u8]> = parsed.iter().map(Vec::as_slice).collect();
     dns64.has_valid_aaaa(&refs)

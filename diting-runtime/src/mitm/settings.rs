@@ -335,8 +335,11 @@ impl MitmSettings {
         outcome: &str,
         rule: &str,
     ) {
-        self.snapshot()
-            .log_http(package, authority, protocol, outcome, rule);
+        let snapshot = self
+            .snapshot
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        snapshot.log_http(package, authority, protocol, outcome, rule);
     }
 }
 

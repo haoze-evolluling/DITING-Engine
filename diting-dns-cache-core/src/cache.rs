@@ -24,6 +24,10 @@ pub struct Hit {
     pub stale: bool,
     pub wire: Vec<u8>,
     pub is_negative: bool,
+    pub rcode: u16,
+    pub blocked: bool,
+    pub synthesized: bool,
+    pub has_ipv6_hints: bool,
     pub chain_targets: Vec<ChainTarget>,
     pub ip_list: Vec<String>,
     pub resolved_ips: String,
@@ -67,6 +71,10 @@ struct Entry {
     expires_at: Instant,
     stale_until: Instant,
     is_negative: bool,
+    rcode: u16,
+    blocked: bool,
+    synthesized: bool,
+    has_ipv6_hints: bool,
     chain_targets: Vec<ChainTarget>,
     ip_list: Vec<String>,
     resolved_ips: String,
@@ -82,6 +90,10 @@ impl Entry {
             stale: false,
             wire: wire::patch_response(&self.wire, &self.ttl_offsets, query_id, ttl)?,
             is_negative: self.is_negative,
+            rcode: self.rcode,
+            blocked: self.blocked,
+            synthesized: self.synthesized,
+            has_ipv6_hints: self.has_ipv6_hints,
             chain_targets: self.chain_targets.clone(),
             ip_list: self.ip_list.clone(),
             resolved_ips: self.resolved_ips.clone(),
@@ -309,11 +321,25 @@ impl Cache {
         self.put_keyed(&buffer[..parts.key_len], response)
     }
 
+    pub fn put_synthesized(&self, query: &[u8], response: &[u8]) -> bool {
+        let Some((buffer, parts)) = build_key(query) else {
+            return false;
+        };
+        self.put_keyed_synthesized(&buffer[..parts.key_len], response)
+    }
+
     pub fn put_keyed(&self, key: &[u8], response: &[u8]) -> bool {
         let Some((domain, qtype, qclass)) = parse_key_parts(key) else {
             return false;
         };
         self.put_keyed_meta(key, domain, qtype, qclass, response)
+    }
+
+    pub fn put_keyed_synthesized(&self, key: &[u8], response: &[u8]) -> bool {
+        let Some((domain, qtype, qclass)) = parse_key_parts(key) else {
+            return false;
+        };
+        self.put_keyed_meta_with(key, domain, qtype, qclass, response, true)
     }
 
     pub fn put_keyed_meta(
@@ -323,6 +349,18 @@ impl Cache {
         qtype: u16,
         qclass: u16,
         response: &[u8],
+    ) -> bool {
+        self.put_keyed_meta_with(key, domain, qtype, qclass, response, false)
+    }
+
+    fn put_keyed_meta_with(
+        &self,
+        key: &[u8],
+        domain: &[u8],
+        qtype: u16,
+        qclass: u16,
+        response: &[u8],
+        synthesized: bool,
     ) -> bool {
         if response.len() < 12 || key.is_empty() || !response_matches_key(key, response) {
             return false;
@@ -385,6 +423,10 @@ impl Cache {
             expires_at,
             stale_until,
             is_negative,
+            rcode: u16::from(meta.rcode),
+            blocked: meta.blocked,
+            synthesized,
+            has_ipv6_hints: meta.has_ipv6_hints,
             chain_targets: meta.chain_targets,
             ip_list: meta.ips,
             resolved_ips: meta.resolved_ips,

@@ -31,16 +31,21 @@ pub struct DohClient {
 }
 
 impl DohClient {
-    pub fn new(trust: Arc<UpstreamTrust>, dialer: Dialer) -> Self {
+    pub fn new(trust: Arc<UpstreamTrust>, dialer: Dialer, host_count: usize) -> Self {
         let connector = DohConnector {
             tls: trust.client_config(&crate::resolver::trust::DOH_ALPN),
             dialer,
         };
+        let max_idle_per_host = pool_max_idle_per_host(
+            TUNING.doh_max_idle_conns,
+            TUNING.doh_max_idle_conns_per_host,
+            host_count,
+        );
         let client = Client::builder(TokioExecutor::new())
             .pool_idle_timeout(Duration::from_nanos(
                 TUNING.doh_idle_conn_timeout_ns.max(1) as u64
             ))
-            .pool_max_idle_per_host(TUNING.doh_max_idle_conns_per_host.max(1) as usize)
+            .pool_max_idle_per_host(max_idle_per_host)
             .build(connector);
         Self { client }
     }
@@ -98,6 +103,16 @@ impl DohClient {
         }
         Ok(out)
     }
+}
+
+fn pool_max_idle_per_host(total: i64, per_host: i64, host_count: usize) -> usize {
+    let total = total.max(1) as usize;
+    let per_host = per_host.max(1) as usize;
+    let hosts = host_count.max(1);
+    if hosts > total {
+        return 0;
+    }
+    per_host.min(total / hosts).max(1)
 }
 
 fn append_limited(out: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
@@ -209,7 +224,17 @@ impl fmt::Debug for TlsIo {
 
 #[cfg(test)]
 mod tests {
-    use super::append_limited;
+    use super::{append_limited, pool_max_idle_per_host};
+
+    #[test]
+    fn the_total_idle_budget_is_split_across_hosts() {
+        assert_eq!(pool_max_idle_per_host(5, 2, 1), 2);
+        assert_eq!(pool_max_idle_per_host(5, 2, 2), 2);
+        assert_eq!(pool_max_idle_per_host(5, 2, 3), 1);
+        assert_eq!(pool_max_idle_per_host(5, 2, 6), 0);
+        assert_eq!(pool_max_idle_per_host(0, 0, 1), 1);
+        assert_eq!(pool_max_idle_per_host(1, 4, 1), 1);
+    }
 
     #[test]
     fn limited_append_stops_at_the_cap() {

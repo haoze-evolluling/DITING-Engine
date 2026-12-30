@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use diting_dns_wire::question_key;
@@ -8,22 +8,35 @@ pub const MAX_ENTRIES: usize = 4096;
 
 struct Entry {
     expires_ns: i64,
+    seq: u64,
     error: String,
 }
 
 #[derive(Default)]
+struct Inner {
+    entries: HashMap<Vec<u8>, Entry>,
+    expirations: BTreeMap<(i64, u64), Vec<u8>>,
+    next_seq: u64,
+}
+
+#[derive(Default)]
 pub struct NegativeCache {
-    entries: Mutex<HashMap<Vec<u8>, Entry>>,
+    inner: Mutex<Inner>,
 }
 
 impl NegativeCache {
     pub fn get(&self, query: &[u8], now_ns: i64) -> Option<String> {
         let key = question_key(query)?.key;
-        let mut entries = self.lock();
-        match entries.get(&key) {
-            Some(entry) if entry.expires_ns > now_ns => Some(entry.error.clone()),
+        let mut inner = self.lock();
+        let expires = inner.entries.get(&key).map(|entry| entry.expires_ns);
+        match expires {
+            Some(expires_ns) if expires_ns > now_ns => {
+                inner.entries.get(&key).map(|entry| entry.error.clone())
+            }
             Some(_) => {
-                entries.remove(&key);
+                if let Some(entry) = inner.entries.remove(&key) {
+                    inner.expirations.remove(&(entry.expires_ns, entry.seq));
+                }
                 None
             }
             None => None,
@@ -34,15 +47,25 @@ impl NegativeCache {
         let Some(key) = question_key(query).map(|key| key.key) else {
             return;
         };
-        let mut entries = self.lock();
-        entries.retain(|_, entry| entry.expires_ns > now_ns);
-        if entries.len() >= MAX_ENTRIES {
-            entries.clear();
+        let mut inner = self.lock();
+        Self::purge_expired(&mut inner, now_ns);
+        if let Some(entry) = inner.entries.remove(&key) {
+            inner.expirations.remove(&(entry.expires_ns, entry.seq));
         }
-        entries.insert(
+        while inner.entries.len() >= MAX_ENTRIES {
+            if !Self::evict_oldest(&mut inner) {
+                break;
+            }
+        }
+        let seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        let expires_ns = now_ns.saturating_add(NEGATIVE_TTL_NS);
+        inner.expirations.insert((expires_ns, seq), key.clone());
+        inner.entries.insert(
             key,
             Entry {
-                expires_ns: now_ns.saturating_add(NEGATIVE_TTL_NS),
+                expires_ns,
+                seq,
                 error: error.to_string(),
             },
         );
@@ -50,18 +73,44 @@ impl NegativeCache {
 
     pub fn remove(&self, query: &[u8]) {
         if let Some(key) = question_key(query).map(|key| key.key) {
-            self.lock().remove(&key);
+            let mut inner = self.lock();
+            if let Some(entry) = inner.entries.remove(&key) {
+                inner.expirations.remove(&(entry.expires_ns, entry.seq));
+            }
         }
     }
 
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut inner = self.lock();
+        inner.entries.clear();
+        inner.expirations.clear();
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Vec<u8>, Entry>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    fn purge_expired(inner: &mut Inner, now_ns: i64) {
+        while let Some((&(expires_ns, _), _)) = inner.expirations.iter().next() {
+            if expires_ns > now_ns {
+                break;
+            }
+            Self::evict_oldest(inner);
+        }
+    }
+
+    fn evict_oldest(inner: &mut Inner) -> bool {
+        let Some(((expires_ns, seq), key)) = inner.expirations.pop_first() else {
+            return false;
+        };
+        if inner
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.expires_ns == expires_ns && entry.seq == seq)
+        {
+            inner.entries.remove(&key);
+        }
+        true
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -91,5 +140,26 @@ mod tests {
         assert_eq!(cache.get(&second, 1).as_deref(), Some("boom"));
         cache.remove(&second);
         assert!(cache.get(&first, 2).is_none());
+    }
+
+    #[test]
+    fn a_full_cache_evicts_the_oldest_entry_and_purges_expired_ones() {
+        let cache = NegativeCache::default();
+        let mut queries = Vec::with_capacity(MAX_ENTRIES + 1);
+        for index in 0..=MAX_ENTRIES {
+            let query = build_query(&format!("host{index}.example."), 1).expect("valid name");
+            cache.put(&query, "err", 0);
+            queries.push(query);
+        }
+        assert!(cache.get(&queries[0], 1).is_none(), "oldest was evicted");
+        assert_eq!(cache.get(&queries[MAX_ENTRIES], 1).as_deref(), Some("err"));
+
+        let fresh = build_query("fresh.example.", 1).expect("valid name");
+        cache.put(&fresh, "err", NEGATIVE_TTL_NS + 10);
+        assert!(cache.get(&queries[1], NEGATIVE_TTL_NS + 11).is_none());
+        assert_eq!(
+            cache.get(&fresh, NEGATIVE_TTL_NS + 11).as_deref(),
+            Some("err")
+        );
     }
 }

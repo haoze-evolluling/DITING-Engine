@@ -4,10 +4,11 @@ mod udp;
 use std::collections::{BTreeMap, VecDeque};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketSet};
+use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::time::{Duration, Instant};
 use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpProtocol, IpVersion, Ipv4Packet, Ipv6Packet,
-    TcpControl, TcpPacket, TcpRepr, UdpPacket, UdpRepr,
+    TcpPacket, TcpRepr, UdpPacket,
 };
 
 use crate::buffer_pool::BufferPool;
@@ -195,18 +196,30 @@ impl Netstack {
                     self.stats.malformed += 1;
                     return;
                 };
-                let Ok(repr) = TcpRepr::parse(
-                    &packet,
-                    &src,
-                    &dst,
-                    &smoltcp::phy::ChecksumCapabilities::default(),
-                ) else {
+                let src_port = packet.src_port();
+                let dst_port = packet.dst_port();
+                if src_port == 0 || dst_port == 0 || !packet.verify_checksum(&src, &dst) {
                     self.stats.malformed += 1;
                     return;
+                }
+                let syn = packet.syn();
+                let fin = packet.fin();
+                let rst = packet.rst();
+                let psh = packet.psh();
+                let valid_control = match (syn, fin, rst, psh) {
+                    (false, false, false, _)
+                    | (true, false, false, _)
+                    | (false, true, false, _)
+                    | (false, false, true, _) => true,
+                    _ => false,
                 };
+                if !valid_control {
+                    self.stats.malformed += 1;
+                    return;
+                }
 
-                let local = IpEndpoint::new(dst, repr.dst_port);
-                let remote = IpEndpoint::new(src, repr.src_port);
+                let local = IpEndpoint::new(dst, dst_port);
+                let remote = IpEndpoint::new(src, src_port);
                 let key = TcpKey::new(local, remote);
 
                 let enqueue = match self.tcp.get_mut(&key) {
@@ -216,7 +229,13 @@ impl Netstack {
                         !std::mem::replace(&mut flow.queued, true)
                     }
                     None => {
-                        if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
+                        if syn && !packet.ack() {
+                            if TcpRepr::parse(&packet, &src, &dst, &ChecksumCapabilities::ignored())
+                                .is_err()
+                            {
+                                self.stats.malformed += 1;
+                                return;
+                            }
                             self.open_tcp(key, now);
                         }
                         false
@@ -231,20 +250,21 @@ impl Netstack {
                     self.stats.malformed += 1;
                     return;
                 };
-                let Ok(repr) = UdpRepr::parse(
-                    &packet,
-                    &src,
-                    &dst,
-                    &smoltcp::phy::ChecksumCapabilities::default(),
-                ) else {
-                    self.stats.malformed += 1;
-                    return;
-                };
-                if repr.dst_port == 0 {
+                let dst_port = packet.dst_port();
+                if dst_port == 0 {
                     self.stats.malformed += 1;
                     return;
                 }
-                self.ensure_udp(repr.dst_port);
+                let checksum_ok = if packet.checksum() == 0 {
+                    matches!((src, dst), (IpAddress::Ipv4(_), IpAddress::Ipv4(_)))
+                } else {
+                    packet.verify_checksum(&src, &dst)
+                };
+                if !checksum_ok {
+                    self.stats.malformed += 1;
+                    return;
+                }
+                self.ensure_udp(dst_port);
             }
             _ => {}
         }

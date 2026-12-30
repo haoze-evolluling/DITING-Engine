@@ -48,6 +48,10 @@ impl DnsCache {
         self.cache.put(query, response)
     }
 
+    pub fn put_synthesized(&self, query: &[u8], response: &[u8]) -> bool {
+        self.cache.put_synthesized(query, response)
+    }
+
     pub fn begin_stale_refresh(&self, query: &[u8]) -> bool {
         self.cache.refresh_begin(query)
     }

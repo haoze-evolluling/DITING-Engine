@@ -64,23 +64,20 @@ impl HashCache {
         let mut found = true;
         let mut blocked = false;
         let mut need_query = Vec::new();
-        let mut requested: Vec<HashPrefix> = Vec::with_capacity(hashes.len());
 
         for hash in hashes {
             let prefix = hash_prefix(hash);
-            let Some(entry) = self.entries.get(&prefix) else {
-                found = false;
-                if !requested.contains(&prefix) {
-                    requested.push(prefix);
-                    need_query.push(*hash);
-                }
-                continue;
+            let missing = match self.entries.get(&prefix) {
+                None => true,
+                Some(entry) => now_ms > entry.expires_ms,
             };
-            if now_ms > entry.expires_ms {
+            if missing {
                 self.remove(prefix);
                 found = false;
-                if !requested.contains(&prefix) {
-                    requested.push(prefix);
+                if !need_query
+                    .iter()
+                    .any(|queued| hash_prefix(queued) == prefix)
+                {
                     need_query.push(*hash);
                 }
                 continue;
@@ -112,13 +109,16 @@ impl HashCache {
             return;
         }
         let expires_ms = now_ms.saturating_add(self.ttl_ms);
+        let mut grouped: HashMap<HashPrefix, Vec<HostnameHash>> = HashMap::new();
+        for candidate in received {
+            grouped
+                .entry(hash_prefix(candidate))
+                .or_default()
+                .push(*candidate);
+        }
         for hash in queried {
             let prefix = hash_prefix(hash);
-            let hits: Vec<HostnameHash> = received
-                .iter()
-                .filter(|candidate| hash_prefix(candidate) == prefix)
-                .copied()
-                .collect();
+            let hits = grouped.get(&prefix).cloned().unwrap_or_default();
 
             if self.entries.contains_key(&prefix) {
                 self.touch(prefix);

@@ -25,14 +25,24 @@ pub async fn forward(
         .map(|info| info.name)
         .collect();
 
-    let dns64_active = qtype == TYPE_AAAA && engine.dns64().is_some();
+    let dns64 = if qtype == TYPE_AAAA {
+        engine.dns64().filter(|kernel| kernel.is_enabled())
+    } else {
+        None
+    };
+    let dns64_active = dns64.is_some();
 
-    if cache.is_enabled() && !dns64_active {
+    if cache.is_enabled() {
         if let Some(hit) = cache.get(query) {
+            let needs_synthesis = dns64_active
+                && !hit.synthesized
+                && !hit.blocked
+                && !dns64
+                    .as_deref()
+                    .is_some_and(|kernel| super::dns64::has_valid_aaaa(kernel, &hit.ip_list));
             if !hit.stale {
-                let extracted = diting_dns_core::message::extract(&hit.wire);
-                let rcode = extracted.as_ref().map(|value| value.rcode).unwrap_or(0);
-                let upstream_blocked = extracted.as_ref().is_some_and(|value| value.blocked);
+                let rcode = hit.rcode;
+                let upstream_blocked = hit.blocked;
                 if !upstream_blocked {
                     if let Some(reason) =
                         engine.ip_rules_blocked(hit.resolved_ips.split(',').map(str::trim))
@@ -61,8 +71,28 @@ pub async fn forward(
                         );
                     }
                 }
+                if needs_synthesis {
+                    if let Some((wire, synthesized)) =
+                        super::dns64::maybe_synthesize(engine, query, domain, qtype, &hit.ip_list)
+                            .await
+                    {
+                        cache.put_synthesized(query, &wire);
+                        engine.note_query(false);
+                        engine.log_row(|| {
+                            row(domain, false, qtype, started, app_name, client)
+                                .resolved_ips(synthesized)
+                                .cached(true)
+                                .cache_hit("HIT")
+                                .upstream("cache")
+                                .rcode(rcode_text(rcode))
+                        });
+                        return Some(with_client_id(wire, query));
+                    }
+                }
                 let resolved_ips = hit.resolved_ips;
-                let Some(response) = strip_ipv6_hints(engine, qtype, hit.wire) else {
+                let Some(response) =
+                    strip_cached_ipv6_hints(engine, qtype, hit.wire, hit.has_ipv6_hints)
+                else {
                     return servfail(
                         engine,
                         query,
@@ -98,10 +128,9 @@ pub async fn forward(
                 return Some(with_client_id(response, query));
             }
 
-            if cache.stale_fallback_enabled() {
-                let extracted = diting_dns_core::message::extract(&hit.wire);
-                let rcode = extracted.as_ref().map(|value| value.rcode).unwrap_or(0);
-                let upstream_blocked = extracted.as_ref().is_some_and(|value| value.blocked);
+            if cache.stale_fallback_enabled() && !needs_synthesis {
+                let rcode = hit.rcode;
+                let upstream_blocked = hit.blocked;
                 if !upstream_blocked {
                     if let Some(reason) =
                         engine.ip_rules_blocked(hit.resolved_ips.split(',').map(str::trim))
@@ -131,7 +160,9 @@ pub async fn forward(
                     }
                 }
                 let resolved_ips = hit.resolved_ips;
-                let Some(response) = strip_ipv6_hints(engine, qtype, hit.wire) else {
+                let Some(response) =
+                    strip_cached_ipv6_hints(engine, qtype, hit.wire, hit.has_ipv6_hints)
+                else {
                     return servfail(
                         engine,
                         query,
@@ -255,6 +286,7 @@ pub async fn forward(
                     super::dns64::maybe_synthesize(engine, query, domain, qtype, &extracted.ips)
                         .await
                 {
+                    cache.put_synthesized(query, &wire);
                     engine.note_query(false);
                     engine.log_row(|| {
                         row(domain, false, qtype, started, app_name, client)
@@ -372,6 +404,18 @@ fn strip_ipv6_hints(engine: &Engine, qtype: u16, response: Vec<u8>) -> Option<Ve
         return Some(response);
     }
     message.to_wire()
+}
+
+fn strip_cached_ipv6_hints(
+    engine: &Engine,
+    qtype: u16,
+    response: Vec<u8>,
+    has_hints: bool,
+) -> Option<Vec<u8>> {
+    if !has_hints {
+        return Some(response);
+    }
+    strip_ipv6_hints(engine, qtype, response)
 }
 
 fn with_client_id(mut response: Vec<u8>, query: &[u8]) -> Vec<u8> {
@@ -600,5 +644,111 @@ mod tests {
         );
         assert_eq!(reply[3] & 0x0f, 0, "NOERROR");
         assert_eq!(u16::from_be_bytes([reply[6], reply[7]]), 1, "answer kept");
+    }
+
+    fn cache_engine(dns64_prefix: Option<&str>) -> Arc<Engine> {
+        let engine = Arc::new(Engine::new());
+        engine
+            .cache()
+            .apply_policy(diting_dns_cache_core::policy::Config {
+                enabled: true,
+                mode: diting_dns_cache_core::policy::TtlMode::FollowDnsTtl,
+                ..Default::default()
+            });
+        let prefixes: Vec<String> = dns64_prefix
+            .map(|prefix| vec![prefix.to_string()])
+            .unwrap_or_default();
+        engine.set_dns64(true, &prefixes).expect("dns64");
+        engine
+    }
+
+    fn prime_dns64_cache(engine: &Engine, prefix: Option<&str>) -> (Vec<u8>, String) {
+        let query = MessageBuilder::query("v4only.example", TYPE_AAAA, CLASS_IN)
+            .finish()
+            .expect("query");
+        let nodata = MessageBuilder::reply_to(&query)
+            .expect("reply")
+            .finish()
+            .expect("nodata");
+        assert!(engine.cache().put(&query, &nodata), "nodata cached");
+        let a_query = MessageBuilder::query("v4only.example", TYPE_A, CLASS_IN)
+            .finish()
+            .expect("a query");
+        let a_response = MessageBuilder::reply_to(&a_query)
+            .expect("reply")
+            .push_answer(ResourceRecord::new(
+                "v4only.example",
+                TYPE_A,
+                CLASS_IN,
+                60,
+                RData::A(std::net::Ipv4Addr::new(192, 0, 2, 33)),
+            ))
+            .finish()
+            .expect("a response");
+        assert!(engine.cache().put(&a_query, &a_response), "a cached");
+        let prefixes: Vec<String> = prefix
+            .map(|prefix| vec![prefix.to_string()])
+            .unwrap_or_default();
+        let kernel = diting_dns64_core::Engine::new(true, &prefixes).expect("kernel");
+        let synthesized = std::net::Ipv6Addr::from(kernel.map([192, 0, 2, 33])).to_string();
+        (query, synthesized)
+    }
+
+    #[test]
+    fn dns64_synthesizes_cached_nodata_and_caches_the_answer() {
+        for prefix in [None, Some("64:ff9b:1::/96")] {
+            let engine = cache_engine(prefix);
+            let (query, expected) = prime_dns64_cache(&engine, prefix);
+            let first = engine
+                .block_on(crate::dns::serve_for_app(&engine, &query, "test"))
+                .expect("synthesized reply");
+            let extracted = extract(&first).expect("extract");
+            assert_eq!(extracted.ips, vec![expected.clone()]);
+            let hit = engine.cache().get(&query).expect("synthesized cached");
+            assert!(hit.synthesized, "prefix {prefix:?}");
+            assert_eq!(hit.resolved_ips, expected);
+
+            let hits_before = engine.cache().stats().total_hits;
+            let second = engine
+                .block_on(crate::dns::serve_for_app(&engine, &query, "test"))
+                .expect("cached reply");
+            assert_eq!(extract(&second).expect("extract").ips, vec![expected]);
+            assert_eq!(
+                engine.cache().stats().total_hits,
+                hits_before + 1,
+                "a synthesized cache hit must not query A again"
+            );
+        }
+    }
+
+    #[test]
+    fn cached_https_answers_keep_ipv6_hint_stripping() {
+        let engine = Arc::new(Engine::new());
+        engine.set_block_ipv6(true);
+        engine
+            .cache()
+            .apply_policy(diting_dns_cache_core::policy::Config {
+                enabled: true,
+                mode: diting_dns_cache_core::policy::TtlMode::FollowDnsTtl,
+                ..Default::default()
+            });
+        let query = MessageBuilder::query("example.com", TYPE_HTTPS, CLASS_IN)
+            .finish()
+            .expect("query");
+        let response = https_response();
+        assert!(engine.cache().put(&query, &response), "cache entry");
+        assert!(
+            engine.cache().get(&query).expect("hit").has_ipv6_hints,
+            "metadata marks hints"
+        );
+
+        let reply = engine
+            .block_on(crate::dns::serve_for_app(&engine, &query, "test"))
+            .expect("cached reply");
+        let parsed = ParsedMessage::parse(&reply).expect("parse");
+        let RData::Https(svcb) = &parsed.answers[0].rdata else {
+            panic!("expected HTTPS");
+        };
+        assert!(svcb.params.is_empty());
     }
 }

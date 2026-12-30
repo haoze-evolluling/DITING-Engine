@@ -350,7 +350,6 @@ impl<R: AsyncRead + Unpin> AsyncRead for InjectingReader<R> {
                 return Poll::Ready(Ok(()));
             }
 
-            this.scratch.resize(READ_CHUNK, 0);
             let mut chunk = ReadBuf::new(&mut this.scratch);
             let read = Pin::new(&mut this.inner).poll_read(cx, &mut chunk);
             let n = match read {
@@ -375,11 +374,21 @@ impl<R: AsyncRead + Unpin> AsyncRead for InjectingReader<R> {
             };
             let outcome = this.injector.process(&mut this.scratch, n, upstream);
             let produced = outcome.out_len.min(this.scratch.len());
+            let take = produced.min(buf.remaining());
+            if take > 0 {
+                buf.put_slice(&this.scratch[..take]);
+            }
             this.pending.clear();
             this.pending_at = 0;
-            this.pending.extend_from_slice(&this.scratch[..produced]);
+            if take < produced {
+                this.pending
+                    .extend_from_slice(&this.scratch[take..produced]);
+            }
             if n == 0 && this.pending.is_empty() && this.injector.pending_len() == 0 {
                 this.done = true;
+            }
+            if take > 0 || !this.pending.is_empty() {
+                return Poll::Ready(Ok(()));
             }
         }
     }

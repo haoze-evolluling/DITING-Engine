@@ -226,8 +226,8 @@ impl ScriptletStore {
             .copied()
             .filter(|&index| !negated_for(&self.rules[index], &host))
             .collect();
-        for (domain, indices) in &self.exceptions_by_host {
-            if domain_matches(&host, domain) {
+        for_each_host_suffix(&host, |domain| {
+            if let Some(indices) = self.exceptions_by_host.get(domain) {
                 exception_indices.extend(
                     indices
                         .iter()
@@ -235,7 +235,7 @@ impl ScriptletStore {
                         .filter(|&index| !negated_for(&self.rules[index], &host)),
                 );
             }
-        }
+        });
         exception_indices.sort_unstable();
         exception_indices.dedup();
         let exceptions: Vec<&ScriptletRule> = exception_indices
@@ -252,17 +252,17 @@ impl ScriptletStore {
                 !negated_for(rule, &host) && !suppressed(rule, &exceptions)
             })
             .collect();
-        for (domain, indices) in &self.by_host {
-            if !domain_matches(&host, domain) {
-                continue;
-            }
+        for_each_host_suffix(&host, |domain| {
+            let Some(indices) = self.by_host.get(domain) else {
+                return;
+            };
             for &index in indices {
                 let rule = &self.rules[index];
                 if !negated_for(rule, &host) && !suppressed(rule, &exceptions) {
                     matched.push(index);
                 }
             }
-        }
+        });
         matched.sort_unstable();
         matched.dedup();
         matched
@@ -272,8 +272,26 @@ impl ScriptletStore {
     }
 }
 
+fn for_each_host_suffix(host: &str, mut visit: impl FnMut(&str)) {
+    if host.is_empty() {
+        return;
+    }
+    let mut remaining = host;
+    loop {
+        visit(remaining);
+        match remaining.find('.') {
+            None => return,
+            Some(index) if index == remaining.len() - 1 => return,
+            Some(index) => remaining = &remaining[index + 1..],
+        }
+    }
+}
+
 fn domain_matches(host: &str, domain: &str) -> bool {
-    host == domain || host.ends_with(&format!(".{domain}"))
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
 }
 
 fn normalize_scriptlet_domains(domains: &[String]) -> Vec<String> {

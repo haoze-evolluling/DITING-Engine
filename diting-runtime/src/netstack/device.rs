@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
+use smoltcp::phy::{self, Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
 pub struct IpDevice {
@@ -44,6 +44,8 @@ impl Device for IpDevice {
         capabilities.max_transmission_unit = self.mtu;
         capabilities.medium = Medium::Ip;
         capabilities.checksum = ChecksumCapabilities::default();
+        capabilities.checksum.tcp = Checksum::Tx;
+        capabilities.checksum.udp = Checksum::Tx;
         capabilities
     }
 

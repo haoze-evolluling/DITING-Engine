@@ -11,6 +11,7 @@ const TYPE_OPT: u16 = 41;
 const TYPE_SVCB: u16 = 64;
 const TYPE_HTTPS: u16 = 65;
 const SVCB_KEY_ECH: u16 = 5;
+const SVCB_KEY_IPV6HINT: u16 = 6;
 const RCODE_NAME_ERROR: u8 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub struct ResponseMeta {
     pub chain_targets: Vec<ChainTarget>,
     pub ips: Vec<String>,
     pub resolved_ips: String,
+    pub blocked: bool,
+    pub has_ipv6_hints: bool,
 }
 
 pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
@@ -109,6 +112,12 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
         let rdata_end = rdata + record.rd_length;
         if rdata_end > wire.len() {
             return None;
+        }
+        if matches!(record.rrtype, TYPE_SVCB | TYPE_HTTPS)
+            && !meta.has_ipv6_hints
+            && svcb_has_ipv6_hint(wire, rdata, rdata_end)
+        {
+            meta.has_ipv6_hints = true;
         }
 
         if index < answer_count {
@@ -159,8 +168,43 @@ pub fn parse_response(wire: &[u8]) -> Option<ResponseMeta> {
         }
     }
 
+    meta.blocked = !meta.ips.is_empty()
+        && meta.ips.iter().all(|text| {
+            text.parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_unspecified() || address.is_loopback())
+        });
     meta.resolved_ips = meta.ips.join(",");
     Some(meta)
+}
+
+fn svcb_has_ipv6_hint(wire: &[u8], rdata: usize, rdata_end: usize) -> bool {
+    if rdata_end < rdata + 3 {
+        return true;
+    }
+    let Some((_, mut params_at)) = read_name(wire, rdata + 2, rdata_end) else {
+        return true;
+    };
+    while params_at < rdata_end {
+        if params_at + 4 > rdata_end {
+            return true;
+        }
+        let Some(key) = read_u16(wire, params_at) else {
+            return true;
+        };
+        let Some(length) = read_u16(wire, params_at + 2) else {
+            return true;
+        };
+        params_at += 4;
+        let length = usize::from(length);
+        if params_at + length > rdata_end {
+            return true;
+        }
+        if key == SVCB_KEY_IPV6HINT {
+            return true;
+        }
+        params_at += length;
+    }
+    false
 }
 
 pub fn patch_response(wire: &[u8], offsets: &[u16], query_id: u16, ttl: u32) -> Option<Vec<u8>> {
