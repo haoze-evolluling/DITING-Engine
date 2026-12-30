@@ -339,10 +339,15 @@ async fn serve_tcp_connection(
             return Ok(());
         }
         let mut query = vec![0u8; size];
-        if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
-            .await
-            .is_err()
-        {
+        match tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => return Ok(()),
+        }
+        if !engine.allow_connection_rate(
+            crate::connection_limit::BucketKind::Query,
+            crate::attribution::UID_UNKNOWN,
+            crate::resolver::now_ns(),
+        ) {
             return Ok(());
         }
         let Some(response) = crate::dns::serve_for_client(&engine, &query, app_name, &client).await
@@ -355,5 +360,104 @@ async fn serve_tcp_connection(
             .await?;
         stream.write_all(&response).await?;
         stream.flush().await?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connection_limit::Config as ConnectionLimitConfig;
+
+    async fn connected_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("listener address");
+        let connecting =
+            tokio::spawn(async move { TcpStream::connect(address).await.expect("connect") });
+        let (server, _) = listener.accept().await.expect("accept");
+        let client = connecting.await.expect("connect task");
+        (server, client)
+    }
+
+    fn framed(query: &[u8]) -> Vec<u8> {
+        let mut out = (query.len() as u16).to_be_bytes().to_vec();
+        out.extend_from_slice(query);
+        out
+    }
+
+    #[tokio::test]
+    async fn a_truncated_tcp_query_body_is_not_served() {
+        let engine = Arc::new(Engine::new());
+        let (server, mut client) = connected_pair().await;
+        let query = crate::resolver::build_query("example.test", 1).expect("query");
+        let mut partial = (query.len() as u16).to_be_bytes().to_vec();
+        partial.extend_from_slice(&query[..query.len() - 1]);
+        client
+            .write_all(&partial)
+            .await
+            .expect("write partial frame");
+        client.shutdown().await.expect("close write half");
+        let peer = client.local_addr().expect("client address");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            serve_tcp_connection(Arc::clone(&engine), server, peer, "test"),
+        )
+        .await
+        .expect("server returns on EOF");
+        assert!(result.is_ok());
+        assert_eq!(
+            engine.total_queries(),
+            0,
+            "a partial query must not be padded with zeroes and served"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tcp_connection_is_cut_off_after_the_query_budget() {
+        let engine = Arc::new(Engine::new());
+        engine.set_rewrite_rules(r#"{"example.test":"1.2.3.4"}"#);
+        engine.set_connection_rate_limit(ConnectionLimitConfig {
+            enabled: true,
+            rate: 5,
+            burst: 10,
+        });
+        let (server, mut client) = connected_pair().await;
+        let peer = client.local_addr().expect("client address");
+        let task = tokio::spawn(serve_tcp_connection(
+            Arc::clone(&engine),
+            server,
+            peer,
+            "test",
+        ));
+        for index in 0..10u16 {
+            let query = crate::resolver::build_query("example.test", 1).expect("query");
+            client
+                .write_all(&framed(&query))
+                .await
+                .expect("write query");
+            let mut length = [0u8; 2];
+            client.read_exact(&mut length).await.expect("read length");
+            let mut response = vec![0u8; u16::from_be_bytes(length) as usize];
+            client
+                .read_exact(&mut response)
+                .await
+                .expect("read response");
+            assert_eq!(&response[..2], &query[..2], "query {index}");
+        }
+        let query = crate::resolver::build_query("example.test", 1).expect("query");
+        client
+            .write_all(&framed(&query))
+            .await
+            .expect("write over-budget query");
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), client.read(&mut byte))
+            .await
+            .expect("connection closes promptly")
+            .expect("read result");
+        assert_eq!(read, 0, "the over-budget query is not answered");
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("server task exits")
+            .expect("join");
+        assert!(result.is_ok());
     }
 }

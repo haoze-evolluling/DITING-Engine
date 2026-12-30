@@ -136,7 +136,9 @@ async fn query_tcp(
 }
 
 async fn exchange_tcp(stream: &mut TcpStream, query: &[u8]) -> Result<Vec<u8>, String> {
-    let framed = encode_length_prefixed(query);
+    let Some(framed) = encode_length_prefixed(query) else {
+        return Err("plain TCP query exceeds 65535 bytes".to_string());
+    };
     stream
         .write_all(&framed)
         .await

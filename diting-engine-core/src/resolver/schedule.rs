@@ -16,6 +16,7 @@ use super::{elapsed_ns, now_ns, plain, Inner, RaceEvent, NO_PROVIDER};
 
 const SYSTEM_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(700);
 const SYSTEM_TOTAL_TIMEOUT: Duration = Duration::from_millis(1500);
+const EMPTY_ERROR_FALLBACK: &str = "resolver attempts failed without an error message";
 
 struct Attempt {
     provider: u32,
@@ -370,7 +371,7 @@ fn finish(
     match outcome {
         Outcome::Silent(message) => (Err(message), None),
         Outcome::Event(event) => {
-            let race = race_event(event);
+            let mut race = race_event(event);
             if race.success {
                 return match winner {
                     Some(response) => (Ok(response), Some(race)),
@@ -378,7 +379,7 @@ fn finish(
                 };
             }
             if race.error_message.is_empty() {
-                return (Ok(Vec::new()), Some(race));
+                race.error_message = EMPTY_ERROR_FALLBACK.to_string();
             }
             (Err(race.error_message.clone()), Some(race))
         }
@@ -441,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_error_list_still_reports_success_to_the_caller() {
+    fn an_empty_error_list_reports_an_explicit_failure() {
         let event = Event {
             success: false,
             strategy: "single",
@@ -457,7 +458,12 @@ mod tests {
             error_message: String::new(),
         };
         let (result, race) = finish(Outcome::Event(event), None);
-        assert_eq!(result.expect("an empty answer"), Vec::<u8>::new());
-        assert!(race.is_some());
+        assert_eq!(
+            result.expect_err("an empty error list is still a failure"),
+            EMPTY_ERROR_FALLBACK
+        );
+        let race = race.expect("a failure still carries a race log");
+        assert!(!race.success);
+        assert_eq!(race.error_message, EMPTY_ERROR_FALLBACK);
     }
 }

@@ -261,7 +261,9 @@ fn retryable_transport(error: &str) -> bool {
 }
 
 async fn exchange(stream: &mut TlsStream<TcpStream>, query: &[u8]) -> Result<Vec<u8>, String> {
-    let framed = encode_length_prefixed(query);
+    let Some(framed) = encode_length_prefixed(query) else {
+        return Err("DoT query exceeds 65535 bytes".to_string());
+    };
     stream
         .write_all(&framed)
         .await

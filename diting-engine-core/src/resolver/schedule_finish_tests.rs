@@ -24,7 +24,7 @@ fn original_finish(
     match outcome {
         Outcome::Silent(message) => (Err(message), None),
         Outcome::Event(event) => {
-            let race = RaceEvent {
+            let mut race = RaceEvent {
                 query_name: String::new(),
                 query_type: 0,
                 strategy: event.strategy.to_string(),
@@ -45,16 +45,24 @@ fn original_finish(
                     None => (Err("resolver winner has no answer".to_string()), Some(race)),
                 };
             }
-            if event.error_message.is_empty() {
-                return (Ok(Vec::new()), Some(race));
+            if race.error_message.is_empty() {
+                race.error_message = EMPTY_ERROR_FALLBACK.to_string();
             }
-            (Err(event.error_message), Some(race))
+            (Err(race.error_message.clone()), Some(race))
         }
     }
 }
 
 #[test]
-fn finishing_results_and_every_log_field_match_the_original() {
+fn an_empty_failure_error_becomes_an_explicit_error() {
+    let (result, race) = finish(Outcome::Event(event(false, "")), None);
+    assert_eq!(result.expect_err("failure"), EMPTY_ERROR_FALLBACK);
+    let race = race.expect("race log");
+    assert_eq!(race.error_message, EMPTY_ERROR_FALLBACK);
+}
+
+#[test]
+fn finishing_results_and_every_log_field_match_the_reference() {
     for strategy in ["single", "primary_backup", "race", "smart_prediction"] {
         for success in [false, true] {
             for error in ["", "timed out", "上游拒绝查询"] {

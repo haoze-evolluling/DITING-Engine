@@ -85,6 +85,30 @@ fn framing_and_length_rules_go_through_the_abi() {
             RESULT_TOO_SMALL
         );
 
+        let max_query = vec![0x5Au8; usize::from(u16::MAX)];
+        let mut max_frame = vec![0u8; max_query.len() + 2];
+        assert_eq!(
+            diting_upstream_frame(
+                max_query.as_ptr(),
+                max_query.len(),
+                max_frame.as_mut_ptr(),
+                max_frame.len()
+            ),
+            max_frame.len() as isize
+        );
+        assert_eq!(&max_frame[..2], &[0xFF, 0xFF]);
+        let too_large = vec![0u8; usize::from(u16::MAX) + 1];
+        let mut oversized_frame = vec![0u8; too_large.len() + 2];
+        assert_eq!(
+            diting_upstream_frame(
+                too_large.as_ptr(),
+                too_large.len(),
+                oversized_frame.as_mut_ptr(),
+                oversized_frame.len()
+            ),
+            RESULT_BAD_ARGUMENT
+        );
+
         assert_eq!(diting_upstream_tcp_response_length(frame.as_ptr(), 2), 2);
         assert_eq!(diting_upstream_tcp_response_length(frame.as_ptr(), 1), -1);
 

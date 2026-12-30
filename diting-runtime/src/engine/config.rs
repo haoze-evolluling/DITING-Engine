@@ -68,7 +68,9 @@ impl Engine {
     }
 
     pub fn set_rewrite_rules(&self, payload: &str) {
-        if payload.is_empty() {
+        if payload.trim().is_empty() {
+            self.rewrites
+                .publish(diting_dns_core::RewriteTable::build(&[]));
             return;
         }
         match rewrites_from_json(payload) {
@@ -216,5 +218,34 @@ impl Engine {
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_rewrite_payload_clears_existing_rules() {
+        let engine = Engine::new();
+        engine.set_rewrite_rules(r#"{"example.test":"1.2.3.4"}"#);
+        assert!(engine.rewrites().lookup("example.test").is_some());
+
+        engine.set_rewrite_rules("");
+        assert!(engine.rewrites().is_empty());
+        assert!(engine.rewrites().lookup("example.test").is_none());
+
+        engine.set_rewrite_rules(r#"{"example.test":"1.2.3.4"}"#);
+        engine.set_rewrite_rules("  ");
+        assert!(engine.rewrites().is_empty());
+    }
+
+    #[test]
+    fn an_invalid_rewrite_payload_keeps_existing_rules() {
+        let engine = Engine::new();
+        engine.set_rewrite_rules(r#"{"example.test":"1.2.3.4"}"#);
+        engine.set_rewrite_rules("{");
+        let entry = engine.rewrites().lookup("example.test").expect("kept");
+        assert_eq!(entry.ip4, "1.2.3.4");
     }
 }

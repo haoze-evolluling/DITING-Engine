@@ -3,16 +3,26 @@ use super::*;
 #[test]
 fn the_request_frame_is_a_two_byte_big_endian_length_then_the_query() {
     let query = [0x12u8, 0x34, 0x56];
-    assert_eq!(encode_length_prefixed(&query), vec![0, 3, 0x12, 0x34, 0x56]);
-    assert_eq!(encode_length_prefixed(&[]), vec![0, 0]);
+    assert_eq!(
+        encode_length_prefixed(&query),
+        Some(vec![0, 3, 0x12, 0x34, 0x56])
+    );
+    assert_eq!(encode_length_prefixed(&[]), Some(vec![0, 0]));
 }
 
 #[test]
-fn the_length_cast_truncates_like_go() {
-    let query = vec![0xABu8; 65_537];
-    let frame = encode_length_prefixed(&query);
-    assert_eq!(&frame[..2], &[0, 1]);
-    assert_eq!(frame.len(), 65_539);
+fn queries_over_the_length_prefix_limit_are_rejected() {
+    let max = vec![0xABu8; usize::from(u16::MAX)];
+    let frame = encode_length_prefixed(&max).expect("65535 bytes fit");
+    assert_eq!(&frame[..2], &[0xFF, 0xFF]);
+    assert_eq!(frame.len(), 65_537);
+    let mut out = vec![0u8; max.len() + 2];
+    assert_eq!(frame_into(&max, &mut out), Some(65_537));
+
+    let too_large = vec![0u8; usize::from(u16::MAX) + 1];
+    assert_eq!(encode_length_prefixed(&too_large), None);
+    let mut out = vec![0u8; too_large.len() + 2];
+    assert_eq!(frame_into(&too_large, &mut out), None);
 }
 
 #[test]

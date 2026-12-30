@@ -6,20 +6,24 @@ const TRUNCATED_FLAG: u8 = 0x02;
 const DNS_HEADER_LEN: usize = 12;
 
 pub fn frame_into(query: &[u8], out: &mut [u8]) -> Option<usize> {
-    if out.len() < query.len() + 2 {
+    let length = u16::try_from(query.len()).ok()?;
+    let needed = query.len() + 2;
+    if out.len() < needed {
         return None;
     }
-    let prefix = (query.len() as u16).to_be_bytes();
-    out[..2].copy_from_slice(&prefix);
-    out[2..2 + query.len()].copy_from_slice(query);
-    Some(query.len() + 2)
+    out[..2].copy_from_slice(&length.to_be_bytes());
+    out[2..needed].copy_from_slice(query);
+    Some(needed)
 }
 
-pub fn encode_length_prefixed(query: &[u8]) -> Vec<u8> {
+pub fn encode_length_prefixed(query: &[u8]) -> Option<Vec<u8>> {
+    if query.len() > usize::from(u16::MAX) {
+        return None;
+    }
     let mut out = vec![0u8; query.len() + 2];
     let written = frame_into(query, &mut out).expect("buffer is sized for the frame");
     out.truncate(written);
-    out
+    Some(out)
 }
 
 pub fn tcp_response_length(header: &[u8]) -> Option<usize> {

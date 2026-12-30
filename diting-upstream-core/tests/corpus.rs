@@ -82,7 +82,11 @@ fn the_tcp_frame_corpus_replays_exactly() {
         let response = bytes(fields[1]);
         let request = bytes(fields[2]);
         assert_eq!(fields[4], "ok", "row {fields:?}");
-        assert_eq!(encode_length_prefixed(&query), request, "row {fields:?}");
+        assert_eq!(
+            encode_length_prefixed(&query).expect("frame"),
+            request,
+            "row {fields:?}"
+        );
         let header = (response.len() as u16).to_be_bytes();
         assert_eq!(
             tcp_response_length(&header),
@@ -104,7 +108,7 @@ fn the_dot_frame_corpus_replays_exactly() {
         let declared: u16 = fields[1].parse().unwrap();
         let body_len: usize = fields[2].parse().unwrap();
         assert_eq!(
-            encode_length_prefixed(&query),
+            encode_length_prefixed(&query).expect("frame"),
             bytes(fields[3]),
             "row {fields:?}"
         );

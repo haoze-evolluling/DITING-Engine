@@ -95,6 +95,9 @@ pub unsafe extern "C" fn diting_upstream_frame(
     let Some(query) = bytes_argument(query, query_len) else {
         return RESULT_BAD_ARGUMENT;
     };
+    if query.len() > usize::from(u16::MAX) {
+        return RESULT_BAD_ARGUMENT;
+    }
     if out.is_null() {
         return RESULT_BAD_ARGUMENT;
     }

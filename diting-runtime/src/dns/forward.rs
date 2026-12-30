@@ -44,9 +44,7 @@ pub async fn forward(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
                 }
-                if engine.rebinding_protection()
-                    && crate::privacy::any_private(hit.resolved_ips.split(',').map(str::trim))
-                {
+                if rebinding_blocked(engine, hit.resolved_ips.split(',').map(str::trim)) {
                     return block(
                         engine,
                         query,
@@ -101,9 +99,7 @@ pub async fn forward(
                         engine, query, domain, qtype, &reason, started, app_name, client,
                     );
                 }
-                if engine.rebinding_protection()
-                    && crate::privacy::any_private(hit.resolved_ips.split(',').map(str::trim))
-                {
+                if rebinding_blocked(engine, hit.resolved_ips.split(',').map(str::trim)) {
                     return block(
                         engine,
                         query,
@@ -215,30 +211,16 @@ pub async fn forward(
                 // reachability-filtered parser: only records reachable
                 // from a QNAME count, and a malformed record no longer
                 // discards the rest of the answer.
-                let chain = response_chain(&response);
-                if let Some(reason) = blocked_chain(
+                if let Some(reason) = blocked_response_reason(
                     engine,
                     &qnames,
-                    chain.as_ref().map_or(&[][..], |chain| &chain.targets),
+                    &response,
+                    &extracted.ips,
                     qtype,
                     app_name,
                 ) {
                     return block(
                         engine, query, domain, qtype, &reason, started, app_name, client,
-                    );
-                }
-                if engine.rebinding_protection()
-                    && crate::privacy::any_private(extracted.ips.iter().map(String::as_str))
-                {
-                    return block(
-                        engine,
-                        query,
-                        domain,
-                        qtype,
-                        "rebinding_protected",
-                        started,
-                        app_name,
-                        client,
                     );
                 }
                 if let Some((wire, synthesized)) =
@@ -288,7 +270,7 @@ pub async fn forward(
 /// one allowed QNAME cannot exempt another question's chain.
 /// `__ALLOW__` is the reason `Policy::evaluate` gives for an allow rule.
 fn blocked_chain(
-    engine: &Arc<Engine>,
+    engine: &Engine,
     qnames: &[String],
     targets: &[ChainTarget],
     qtype: u16,
@@ -322,6 +304,32 @@ fn blocked_chain(
         }
     }
     None
+}
+
+pub(crate) fn blocked_response_reason(
+    engine: &Engine,
+    qnames: &[String],
+    response: &[u8],
+    ips: &[String],
+    qtype: u16,
+    app_name: &str,
+) -> Option<String> {
+    let chain = response_chain(response);
+    if let Some(reason) = blocked_chain(
+        engine,
+        qnames,
+        chain.as_ref().map_or(&[][..], |chain| &chain.targets),
+        qtype,
+        app_name,
+    ) {
+        return Some(reason);
+    }
+    rebinding_blocked(engine, ips.iter().map(String::as_str))
+        .then(|| "rebinding_protected".to_string())
+}
+
+fn rebinding_blocked<'a>(engine: &Engine, ips: impl Iterator<Item = &'a str>) -> bool {
+    engine.rebinding_protection() && crate::privacy::any_private(ips)
 }
 
 fn strip_ipv6_hints(engine: &Engine, qtype: u16, response: Vec<u8>) -> Option<Vec<u8>> {
@@ -453,6 +461,41 @@ mod tests {
             ),
             None,
             "every QNAME allowed exempts the chain"
+        );
+    }
+
+    #[test]
+    fn an_https_target_blocked_by_policy_is_detected() {
+        let engine = Arc::new(Engine::new());
+        engine.set_filter_dns(true);
+        let error = engine
+            .apply_rule_snapshot(r#"{"filterEnabled":true,"globalBlock":["tracker.example"]}"#);
+        assert!(error.is_empty(), "{error}");
+        let query = MessageBuilder::query("allowed.example", TYPE_HTTPS, CLASS_IN)
+            .finish()
+            .expect("query");
+        let response = MessageBuilder::reply_to(&query)
+            .expect("reply")
+            .push_answer(ResourceRecord::new(
+                "allowed.example",
+                TYPE_HTTPS,
+                CLASS_IN,
+                60,
+                RData::Https(SvcbRData::new(1, "tracker.example")),
+            ))
+            .finish()
+            .expect("wire");
+        assert_eq!(
+            blocked_response_reason(
+                &engine,
+                &["allowed.example".to_string()],
+                &response,
+                &[],
+                TYPE_HTTPS,
+                "app",
+            )
+            .as_deref(),
+            Some("tracker.example")
         );
     }
 
