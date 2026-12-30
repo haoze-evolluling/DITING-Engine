@@ -108,7 +108,7 @@ impl TrafficTracker {
     }
 
     pub fn unique_uids(&self) -> u32 {
-        self.read().uids.len() as u32
+        u32::try_from(self.read().uids.len()).unwrap_or(u32::MAX)
     }
 
     pub fn totals(&self, uid: i32) -> Option<(u64, u64)> {

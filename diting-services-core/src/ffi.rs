@@ -57,29 +57,33 @@ pub unsafe extern "C" fn diting_services_core_call(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let input = if text.is_null() || len == 0 {
-        &[]
-    } else {
-        std::slice::from_raw_parts(text, len)
-    };
-    let request: Option<Value> = serde_json::from_slice(input).ok();
-    let answer = request.as_ref().and_then(handle_operation).map(payload);
-    respond(answer, out_len)
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        let input = if text.is_null() || len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(text, len)
+        };
+        let request: Option<Value> = serde_json::from_slice(input).ok();
+        let answer = request.as_ref().and_then(handle_operation).map(payload);
+        respond(answer, out_len)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn diting_services_core_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
 pub extern "C" fn diting_services_core_alloc(size: usize) -> *mut u8 {
-    alloc_zeroed(size)
+    diting_ffi_core::guard(std::ptr::null_mut(), || alloc_zeroed(size))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_services_core_free(pointer: *mut u8, size: usize) {
-    free_owned(pointer, size);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, size);
+    })
 }
 
 #[cfg(test)]

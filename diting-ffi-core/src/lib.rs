@@ -1,3 +1,4 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 mod registry;
@@ -6,6 +7,17 @@ pub use registry::{free_handle, with_handle, with_locked_handle, HandleRegistry}
 
 pub const STATUS_OK: u32 = 0;
 pub const STATUS_BAD_ARGUMENT: u32 = 1;
+
+/// Runs an FFI body with panic protection.
+///
+/// A panic inside `body` is caught and converted into `fallback` instead of
+/// unwinding across the C ABI boundary, where it would abort the process.
+pub fn guard<T, F: FnOnce() -> T>(fallback: T, body: F) -> T {
+    match catch_unwind(AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => fallback,
+    }
+}
 
 /// Reads an input buffer, treating a null pointer or a zero length as empty.
 ///
@@ -176,8 +188,8 @@ pub unsafe fn respond(bytes: Option<Vec<u8>>, out_len: *mut usize) -> *mut u8 {
 #[cfg(test)]
 mod tests {
     use super::{
-        alloc_zeroed, bytes_argument, free_owned, input_at, into_buffer, respond, text_argument,
-        write_owned, STATUS_BAD_ARGUMENT, STATUS_OK,
+        alloc_zeroed, bytes_argument, free_owned, guard, input_at, into_buffer, respond,
+        text_argument, write_owned, STATUS_BAD_ARGUMENT, STATUS_OK,
     };
 
     #[test]
@@ -255,5 +267,12 @@ mod tests {
         assert_eq!(length, 0);
         // SAFETY: Null is rejected without dereferencing.
         assert!(unsafe { respond(Some(vec![1]), std::ptr::null_mut()) }.is_null());
+    }
+
+    #[test]
+    fn guard_returns_values_and_converts_panics_to_the_fallback() {
+        assert_eq!(guard(9, || 4), 4);
+        let caught = guard(9, || -> i32 { panic!("boom") });
+        assert_eq!(caught, 9);
     }
 }

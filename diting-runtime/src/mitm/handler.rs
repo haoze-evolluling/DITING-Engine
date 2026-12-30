@@ -8,7 +8,7 @@ use crate::mitm::cancel::{wait_cancelled, Cancel};
 use crate::mitm::filter;
 use crate::mitm::http::{Protocol, Relay};
 use crate::mitm::limits::{MitmLimits, SessionPermit};
-use crate::mitm::local::{self, LocalMode};
+use crate::mitm::local::{self, LocalMode, LocalTimeouts};
 use crate::mitm::session::{DialError, Dialed, UpstreamDialer};
 use crate::mitm::settings::{ALPN_H2, ALPN_HTTP1};
 use crate::mitm::stream::ClientStream;
@@ -208,30 +208,31 @@ pub async fn handle_tcp_cancellable(
         return;
     }
 
-    if local::is_asset_host(&hostname) {
-        let mode = LocalMode::Assets {
+    let local_mode = if local::is_asset_host(&hostname) {
+        Some(LocalMode::Assets {
             engine: Arc::clone(&engine),
-        };
-        serve_local(
-            &mitm,
-            stream,
-            &hostname,
-            protocol,
-            mode,
-            &client_alpn,
-            &cancel,
-            &limits,
-        )
-        .await;
-        return;
-    }
-
-    if let Some(target) = rewrite_target(&engine, &hostname) {
-        let mode = LocalMode::Redirect {
+        })
+    } else {
+        rewrite_target(&engine, &hostname).map(|target| LocalMode::Redirect {
             target,
             engine: Arc::clone(&engine),
             package: context.app.clone(),
             protocol,
+        })
+    };
+    if let Some(mode) = local_mode {
+        let Some(_session_permit) = mitm.try_enter_session(limits.max_sessions) else {
+            log_http(
+                &engine,
+                &mitm,
+                &context.app,
+                &hostname,
+                protocol.name(),
+                "passthrough",
+                "max_sessions",
+            );
+            peek.run(known_hostname, stream).await;
+            return;
         };
         serve_local(
             &mitm,
@@ -803,7 +804,12 @@ async fn serve_local(
             .is_some_and(|protocol| protocol == ALPN_H2);
         let cancelled = tokio::select! {
             _ = wait_cancelled(cancel) => true,
-            _ = local::serve_local_with_protocol(client, mode, client_h2) => false,
+            _ = local::serve_local_with_protocol(
+                client,
+                mode,
+                client_h2,
+                LocalTimeouts::from_limits(limits),
+            ) => false,
         };
         if cancelled {
             abort_handle.abort();
@@ -812,7 +818,7 @@ async fn serve_local(
     }
     let cancelled = tokio::select! {
         _ = wait_cancelled(cancel) => true,
-        _ = local::serve_local(stream, mode) => false,
+        _ = local::serve_local(stream, mode, LocalTimeouts::from_limits(limits)) => false,
     };
     if cancelled {
         abort_handle.abort();

@@ -18,7 +18,7 @@ const STATUS_BAD_PAYLOAD: u32 = 2;
 
 #[no_mangle]
 pub extern "C" fn diting_cosmetic_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -30,16 +30,18 @@ pub unsafe extern "C" fn diting_cosmetic_link_tag(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(host) = text(host, host_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let Some(asset_host) = text(asset_host, asset_host_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    write_text(out, out_len, link_tag(&host, &asset_host).as_bytes())
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(host) = text(host, host_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let Some(asset_host) = text(asset_host, asset_host_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        write_text(out, out_len, link_tag(&host, &asset_host).as_bytes())
+    })
 }
 
 #[no_mangle]
@@ -49,13 +51,15 @@ pub unsafe extern "C" fn diting_cosmetic_normalize_host(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(host) = text(host, host_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    write_text(out, out_len, normalize_host(&host).as_bytes())
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(host) = text(host, host_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        write_text(out, out_len, normalize_host(&host).as_bytes())
+    })
 }
 
 #[no_mangle]
@@ -64,25 +68,29 @@ pub unsafe extern "C" fn diting_cosmetic_rules_new(
     payload_len: usize,
     out: *mut *mut RuleSet,
 ) -> u32 {
-    let Some(payload) = slice_from(payload, payload_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Ok(rules) = decode_rules(payload) else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    *out = Box::into_raw(Box::new(rules));
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(payload) = slice_from(payload, payload_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Ok(rules) = decode_rules(payload) else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        *out = Box::into_raw(Box::new(rules));
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_cosmetic_rules_free(handle: *mut RuleSet) {
-    if handle.is_null() {
-        return;
-    }
-    drop(Box::from_raw(handle));
+    diting_ffi_core::guard((), || {
+        if handle.is_null() {
+            return;
+        }
+        drop(Box::from_raw(handle));
+    })
 }
 
 #[no_mangle]
@@ -93,16 +101,18 @@ pub unsafe extern "C" fn diting_cosmetic_rules_render(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(host) = text(host, host_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    match handle.as_ref() {
-        Some(rules) => write_text(out, out_len, rules.render(&host).as_bytes()),
-        None => write_text(out, out_len, RuleSet::Empty.render(&host).as_bytes()),
-    }
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(host) = text(host, host_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        match handle.as_ref() {
+            Some(rules) => write_text(out, out_len, rules.render(&host).as_bytes()),
+            None => write_text(out, out_len, RuleSet::Empty.render(&host).as_bytes()),
+        }
+    })
 }
 
 #[no_mangle]
@@ -112,18 +122,22 @@ pub unsafe extern "C" fn diting_cosmetic_host_suffixes(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(host) = text(host, host_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_owned(encode_text_list(&host_suffixes(&host)), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(host) = text(host, host_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_owned(encode_text_list(&host_suffixes(&host)), out, out_len)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_cosmetic_is_asset_host(host: *const u8, host_len: usize) -> i32 {
-    let Some(host) = text(host, host_len) else {
-        return 0;
-    };
-    i32::from(is_asset_host(&host))
+    diting_ffi_core::guard(0, || {
+        let Some(host) = text(host, host_len) else {
+            return 0;
+        };
+        i32::from(is_asset_host(&host))
+    })
 }
 
 #[no_mangle]
@@ -137,17 +151,20 @@ pub unsafe extern "C" fn diting_cosmetic_local_response(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let (Some(path), Some(host_query)) = (text(path, path_len), text(host_query, host_query_len))
-    else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let empty = RuleSet::Empty;
-    let rules = handle.as_ref().unwrap_or(&empty);
-    write_owned(
-        encode_response(&respond(&path, &host_query, rules, payload_bytes)),
-        out,
-        out_len,
-    )
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let (Some(path), Some(host_query)) =
+            (text(path, path_len), text(host_query, host_query_len))
+        else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let empty = RuleSet::Empty;
+        let rules = handle.as_ref().unwrap_or(&empty);
+        write_owned(
+            encode_response(&respond(&path, &host_query, rules, payload_bytes)),
+            out,
+            out_len,
+        )
+    })
 }
 
 fn write_text(out: *mut *mut u8, out_len: *mut usize, text: &[u8]) -> u32 {
@@ -156,7 +173,9 @@ fn write_text(out: *mut *mut u8, out_len: *mut usize, text: &[u8]) -> u32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_cosmetic_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[no_mangle]
@@ -165,26 +184,30 @@ pub unsafe extern "C" fn diting_cosmetic_new(
     link_len: usize,
     out: *mut *mut Injector,
 ) -> u32 {
-    let Some(link) = slice_from(link, link_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let tag = match decode_text(link) {
-        Ok(tag) => tag,
-        Err(_) => return STATUS_BAD_PAYLOAD,
-    };
-    *out = Box::into_raw(Box::new(Injector::new(tag.into_bytes())));
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(link) = slice_from(link, link_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let tag = match decode_text(link) {
+            Ok(tag) => tag,
+            Err(_) => return STATUS_BAD_PAYLOAD,
+        };
+        *out = Box::into_raw(Box::new(Injector::new(tag.into_bytes())));
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_cosmetic_free(handle: *mut Injector) {
-    if handle.is_null() {
-        return;
-    }
-    drop(Box::from_raw(handle));
+    diting_ffi_core::guard((), || {
+        if handle.is_null() {
+            return;
+        }
+        drop(Box::from_raw(handle));
+    })
 }
 
 #[no_mangle]
@@ -193,13 +216,15 @@ pub unsafe extern "C" fn diting_cosmetic_pending(
     buffer: *mut u8,
     capacity: usize,
 ) -> u32 {
-    let Some(injector) = handle.as_mut() else {
-        return 0;
-    };
-    let Some(buffer) = buffer_range(buffer, capacity) else {
-        return 0;
-    };
-    injector.pending_into(buffer) as u32
+    diting_ffi_core::guard(0, || {
+        let Some(injector) = handle.as_mut() else {
+            return 0;
+        };
+        let Some(buffer) = buffer_range(buffer, capacity) else {
+            return 0;
+        };
+        injector.pending_into(buffer).min(u32::MAX as usize) as u32
+    })
 }
 
 #[no_mangle]
@@ -212,22 +237,24 @@ pub unsafe extern "C" fn diting_cosmetic_process(
     out_len: *mut u32,
     out_keep_error: *mut u8,
 ) -> u32 {
-    let Some(injector) = handle.as_mut() else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let Some(buffer) = buffer_range(buffer, capacity) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out_len.is_null() || out_keep_error.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Outcome {
-        out_len: written,
-        keep_error,
-    } = injector.process(buffer, n, Upstream::from_abi(flags));
-    *out_len = written as u32;
-    *out_keep_error = u8::from(keep_error);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(injector) = handle.as_mut() else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let Some(buffer) = buffer_range(buffer, capacity) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out_len.is_null() || out_keep_error.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Outcome {
+            out_len: written,
+            keep_error,
+        } = injector.process(buffer, n, Upstream::from_abi(flags));
+        *out_len = written.min(u32::MAX as usize) as u32;
+        *out_keep_error = u8::from(keep_error);
+        STATUS_OK
+    })
 }
 
 unsafe fn buffer_range<'a>(pointer: *mut u8, capacity: usize) -> Option<&'a mut [u8]> {

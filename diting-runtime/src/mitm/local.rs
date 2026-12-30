@@ -1,17 +1,36 @@
 use std::convert::Infallible;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::engine::Engine;
+use crate::mitm::activity::{guarded, idle_watch, Activity, ActivityGuard};
 use crate::mitm::http::{full_response, BoxError, Protocol, ResponseBody};
+use crate::mitm::limits::MitmLimits;
 use crate::mitm::settings::{MitmSettings, SettingsSnapshot};
+
+#[derive(Clone, Copy, Debug)]
+pub struct LocalTimeouts {
+    pub request_header: Duration,
+    pub idle: Duration,
+}
+
+impl LocalTimeouts {
+    pub fn from_limits(limits: &MitmLimits) -> Self {
+        LocalTimeouts {
+            request_header: limits.request_header_timeout(),
+            idle: limits.session_idle_timeout(),
+        }
+    }
+}
 
 pub fn is_asset_host(host: &str) -> bool {
     diting_cosmetic_core::is_asset_host(host)
@@ -102,37 +121,62 @@ pub fn payload_too_large(reason: &str) -> Response<ResponseBody> {
     )
 }
 
-pub async fn serve_local<C>(client: C, mode: LocalMode) -> Result<(), BoxError>
+pub async fn serve_local<C>(
+    client: C,
+    mode: LocalMode,
+    timeouts: LocalTimeouts,
+) -> Result<(), BoxError>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_local_with_protocol(client, mode, false).await
+    serve_local_with_protocol(client, mode, false, timeouts).await
 }
 
 pub async fn serve_local_with_protocol<C>(
     client: C,
     mode: LocalMode,
     client_h2: bool,
+    timeouts: LocalTimeouts,
 ) -> Result<(), BoxError>
 where
     C: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mode = Arc::new(mode);
+    let activity = Arc::new(Activity::default());
+    let service_activity = Arc::clone(&activity);
     let service = service_fn(move |request: Request<Incoming>| {
         let mode = Arc::clone(&mode);
-        async move { Ok::<Response<ResponseBody>, Infallible>(mode.answer(&request)) }
+        service_activity.inflight.fetch_add(1, Ordering::Relaxed);
+        let guard = ActivityGuard(Arc::clone(&service_activity));
+        async move {
+            let response = mode.answer(&request);
+            let response = response.map(|body| guarded(body, guard));
+            Ok::<Response<ResponseBody>, Infallible>(response)
+        }
     });
+    let idle = idle_watch(Arc::clone(&activity), timeouts.idle);
+    tokio::pin!(idle);
     if client_h2 {
-        hyper::server::conn::http2::Builder::new(TokioExecutor::new())
-            .serve_connection(TokioIo::new(client), service)
-            .await
-            .map_err(|error| -> BoxError { Box::new(error) })
+        let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .keep_alive_timeout(timeouts.idle)
+            .serve_connection(TokioIo::new(client), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = connection.as_mut() => result.map_err(|error| -> BoxError { Box::new(error) }),
+            _ = &mut idle => Ok(()),
+        }
     } else {
-        hyper::server::conn::http1::Builder::new()
+        let connection = hyper::server::conn::http1::Builder::new()
             .keep_alive(true)
-            .serve_connection(TokioIo::new(client), service)
-            .await
-            .map_err(|error| -> BoxError { Box::new(error) })
+            .timer(TokioTimer::new())
+            .header_read_timeout(timeouts.request_header)
+            .serve_connection(TokioIo::new(client), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = connection.as_mut() => result.map_err(|error| -> BoxError { Box::new(error) }),
+            _ = &mut idle => Ok(()),
+        }
     }
 }
 
@@ -339,5 +383,50 @@ mod tests {
         let response = no_content_response();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_local_header_is_closed_after_the_timeout() {
+        let (_client, server) = tokio::io::duplex(1024);
+        let mode = LocalMode::Assets {
+            engine: Arc::new(Engine::new()),
+        };
+        let timeouts = LocalTimeouts {
+            request_header: Duration::from_millis(50),
+            idle: Duration::from_secs(1),
+        };
+        let task = tokio::spawn(serve_local_with_protocol(server, mode, false, timeouts));
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the stalled header times out")
+            .expect("join");
+        assert!(result.is_err(), "a header timeout ends the connection");
+    }
+
+    #[tokio::test]
+    async fn an_idle_local_keepalive_connection_is_reaped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, server) = tokio::io::duplex(4096);
+        let mode = LocalMode::Assets {
+            engine: Arc::new(Engine::new()),
+        };
+        let timeouts = LocalTimeouts {
+            request_header: Duration::from_millis(200),
+            idle: Duration::from_millis(100),
+        };
+        let task = tokio::spawn(serve_local_with_protocol(server, mode, false, timeouts));
+        client
+            .write_all(b"GET /ad.js?h=example.test HTTP/1.1\r\nHost: local.pwhs.app\r\n\r\n")
+            .await
+            .expect("write request");
+        let mut buffer = [0u8; 1024];
+        let read = client.read(&mut buffer).await.expect("read response");
+        assert!(read > 0, "the local service answers before going idle");
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("the idle connection is reaped")
+            .expect("join")
+            .expect("connection closes cleanly");
     }
 }

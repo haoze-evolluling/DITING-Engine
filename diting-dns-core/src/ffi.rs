@@ -23,7 +23,7 @@ const STATUS_BAD_PAYLOAD: u32 = 2;
 
 #[no_mangle]
 pub extern "C" fn diting_dns_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -33,20 +33,22 @@ pub unsafe extern "C" fn diting_dns_query_info(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() || (query.is_null() && query_len > 0) {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let data = if query_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(query, query_len)
-    };
-    let info = query_info(data);
-    let Ok(encoded) = encode_query_info(info.valid, &info.name, info.qtype) else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    write_payload(encoded, out, out_len);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() || (query.is_null() && query_len > 0) {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let data = if query_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(query, query_len)
+        };
+        let info = query_info(data);
+        let Ok(encoded) = encode_query_info(info.valid, &info.name, info.qtype) else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        write_payload(encoded, out, out_len);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
@@ -58,30 +60,32 @@ pub unsafe extern "C" fn diting_dns_validate(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null()
-        || out_len.is_null()
-        || (query.is_null() && query_len > 0)
-        || (response.is_null() && response_len > 0)
-    {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let query = if query_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(query, query_len)
-    };
-    let response = if response_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(response, response_len)
-    };
-    let validation = validate(query, response);
-    write_payload(
-        encode_validation(validation.status, validation.rcode),
-        out,
-        out_len,
-    );
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null()
+            || out_len.is_null()
+            || (query.is_null() && query_len > 0)
+            || (response.is_null() && response_len > 0)
+        {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let query = if query_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(query, query_len)
+        };
+        let response = if response_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(response, response_len)
+        };
+        let validation = validate(query, response);
+        write_payload(
+            encode_validation(validation.status, validation.rcode),
+            out,
+            out_len,
+        );
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
@@ -91,46 +95,56 @@ pub unsafe extern "C" fn diting_dns_extract(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() || (response.is_null() && response_len > 0) {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let data = if response_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(response, response_len)
-    };
-    let Some(extracted) = extract(data) else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    let Ok(encoded) = encode_extracted(&extracted) else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    write_payload(encoded, out, out_len);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() || (response.is_null() && response_len > 0) {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let data = if response_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(response, response_len)
+        };
+        let Some(extracted) = extract(data) else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        let Ok(encoded) = encode_extracted(&extracted) else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        write_payload(encoded, out, out_len);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn diting_dns_blocks_new() -> *mut DynamicBlocks {
-    Box::into_raw(Box::new(DynamicBlocks::new()))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(DynamicBlocks::new()))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_blocks_free(handle: *mut DynamicBlocks) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_blocks_reset(handle: *const DynamicBlocks) {
-    if let Some(blocks) = handle.as_ref() {
-        blocks.reset();
-    }
+    diting_ffi_core::guard((), || {
+        if let Some(blocks) = handle.as_ref() {
+            blocks.reset();
+        }
+    })
 }
 
 #[no_mangle]
@@ -145,20 +159,22 @@ pub unsafe extern "C" fn diting_dns_blocks_response(
     fallback: u32,
     now_ns: i64,
 ) -> u32 {
-    let (Some(blocks), Some(domain)) = (handle.as_ref(), text(domain, domain_len)) else {
-        return fallback;
-    };
-    blocks.response_for(
-        domain,
-        &BlockConfig {
-            enabled: enabled != 0,
-            request_threshold: threshold,
-            window_ns,
-            nx_domain_ns: nxdomain_ns,
-        },
-        fallback,
-        now_ns,
-    )
+    diting_ffi_core::guard(fallback, || {
+        let (Some(blocks), Some(domain)) = (handle.as_ref(), text(domain, domain_len)) else {
+            return fallback;
+        };
+        blocks.response_for(
+            domain,
+            &BlockConfig {
+                enabled: enabled != 0,
+                request_threshold: threshold,
+                window_ns,
+                nx_domain_ns: nxdomain_ns,
+            },
+            fallback,
+            now_ns,
+        )
+    })
 }
 
 unsafe fn write_plan(
@@ -184,13 +200,16 @@ pub unsafe extern "C" fn diting_dns_reply_block(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Some(query) = bytes(query, query_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_plan(reply::block(query, mode as u8), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Some(query) = bytes(query, query_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let mode = u8::try_from(mode).unwrap_or(reply::RESPONSE_CUSTOM_IP);
+        write_plan(reply::block(query, mode), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -200,13 +219,15 @@ pub unsafe extern "C" fn diting_dns_reply_local_asset(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Some(query) = bytes(query, query_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_plan(reply::local_asset(query), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Some(query) = bytes(query, query_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_plan(reply::local_asset(query), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -216,13 +237,15 @@ pub unsafe extern "C" fn diting_dns_reply_ddr(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Some(query) = bytes(query, query_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_plan(reply::ddr(query), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Some(query) = bytes(query, query_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_plan(reply::ddr(query), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -232,13 +255,15 @@ pub unsafe extern "C" fn diting_dns_reply_servfail(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Some(query) = bytes(query, query_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_plan(reply::servfail(query), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Some(query) = bytes(query, query_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_plan(reply::servfail(query), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -250,13 +275,15 @@ pub unsafe extern "C" fn diting_dns_reply_rewrite_ip(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let (Some(query), Some(ip)) = (bytes(query, query_len), text(ip, ip_len)) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_plan(reply::rewrite_ip(query, ip), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let (Some(query), Some(ip)) = (bytes(query, query_len), text(ip, ip_len)) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_plan(reply::rewrite_ip(query, ip), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -270,17 +297,19 @@ pub unsafe extern "C" fn diting_dns_reply_rewrite_cname(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let (Some(query), Some(target), Some(resolved)) = (
-        bytes(query, query_len),
-        text(target, target_len),
-        bytes(resolved, resolved_len),
-    ) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_plan(reply::rewrite_cname(query, target, resolved), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let (Some(query), Some(target), Some(resolved)) = (
+            bytes(query, query_len),
+            text(target, target_len),
+            bytes(resolved, resolved_len),
+        ) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_plan(reply::rewrite_cname(query, target, resolved), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -288,13 +317,15 @@ pub unsafe extern "C" fn diting_dns_rewrite_new(
     payload: *const u8,
     payload_len: usize,
 ) -> *mut RewriteTable {
-    let Some(payload) = bytes(payload, payload_len) else {
-        return std::ptr::null_mut();
-    };
-    let Some(entries) = decode_rewrite_entries(payload) else {
-        return std::ptr::null_mut();
-    };
-    Box::into_raw(Box::new(RewriteTable::build(&entries)))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        let Some(payload) = bytes(payload, payload_len) else {
+            return std::ptr::null_mut();
+        };
+        let Some(entries) = decode_rewrite_entries(payload) else {
+            return std::ptr::null_mut();
+        };
+        Box::into_raw(Box::new(RewriteTable::build(&entries)))
+    })
 }
 
 #[no_mangle]
@@ -305,24 +336,28 @@ pub unsafe extern "C" fn diting_dns_rewrite_lookup(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let (Some(table), Some(domain)) = (handle.as_ref(), text(domain, domain_len)) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    if out.is_null() || out_len.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let Ok(encoded) = encode_lookup(table.lookup(domain)) else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    write_payload(encoded, out, out_len);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let (Some(table), Some(domain)) = (handle.as_ref(), text(domain, domain_len)) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let Ok(encoded) = encode_lookup(table.lookup(domain)) else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        write_payload(encoded, out, out_len);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_rewrite_free(handle: *mut RewriteTable) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[cfg(test)]

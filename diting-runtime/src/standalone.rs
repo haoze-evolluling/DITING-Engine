@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener,
     UdpSocket as StdUdpSocket,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -18,11 +19,19 @@ use crate::error::{EngineError, EngineResult};
 pub const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const UDP_BUFFER: usize = 4096;
 pub const MAX_INFLIGHT: usize = 256;
+pub const MAX_UDP_INFLIGHT: usize = MAX_INFLIGHT;
+pub const MAX_TCP_INFLIGHT: usize = MAX_INFLIGHT;
+pub const MAX_TCP_CONNECTIONS_PER_IP: usize = 32;
+
+const ERROR_BACKOFF_INITIAL_MS: u64 = 5;
+const ERROR_BACKOFF_MAX_MS: u64 = 500;
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub struct Standalone {
     port: u16,
     stopped: Arc<AtomicBool>,
     tasks: Vec<JoinHandle<()>>,
+    done: Option<std_mpsc::Receiver<()>>,
 }
 
 impl Standalone {
@@ -40,9 +49,8 @@ impl Standalone {
         for task in &tasks {
             task.abort();
         }
-        let deadline = std::time::Instant::now() + Duration::from_millis(250);
-        while tasks.iter().any(|task| !task.is_finished()) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
+        if let Some(done) = self.done.take() {
+            let _ = done.recv_timeout(SHUTDOWN_TIMEOUT);
         }
     }
 }
@@ -86,7 +94,10 @@ fn start_on(
     }
 
     let stopped = Arc::new(AtomicBool::new(false));
-    let permits = Arc::new(Semaphore::new(MAX_INFLIGHT));
+    let udp_permits = Arc::new(Semaphore::new(MAX_UDP_INFLIGHT));
+    let tcp_permits = Arc::new(Semaphore::new(MAX_TCP_INFLIGHT));
+    let connections = IpConnectionLimiter::new();
+    let (done_tx, done_rx) = std_mpsc::channel::<()>();
 
     let (udp4, tcp4) = to_async(engine.runtime(), udp4, tcp4);
     let udp6 = udp6.map(|socket| to_async_udp(engine.runtime(), socket));
@@ -96,36 +107,44 @@ fn start_on(
     tasks.push(spawn_udp(
         Arc::clone(&engine),
         udp4,
-        permits.clone(),
+        udp_permits.clone(),
         stopped.clone(),
+        done_tx.clone(),
     ));
     tasks.push(spawn_tcp(
         Arc::clone(&engine),
         tcp4,
-        permits.clone(),
+        tcp_permits.clone(),
         stopped.clone(),
+        Arc::clone(&connections),
+        done_tx.clone(),
     ));
     if let Some(udp6) = udp6 {
         tasks.push(spawn_udp(
             Arc::clone(&engine),
             udp6,
-            permits.clone(),
+            udp_permits.clone(),
             stopped.clone(),
+            done_tx.clone(),
         ));
     }
     if let Some(tcp6) = tcp6 {
         tasks.push(spawn_tcp(
             Arc::clone(&engine),
             tcp6,
-            permits.clone(),
+            tcp_permits.clone(),
             stopped.clone(),
+            connections,
+            done_tx.clone(),
         ));
     }
+    drop(done_tx);
 
     Ok(Standalone {
         port,
         stopped,
         tasks,
+        done: Some(done_rx),
     })
 }
 
@@ -221,17 +240,93 @@ fn rate_addr(peer: SocketAddr) -> Option<diting_ratelimit_core::Addr> {
     }
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(address) => match address.to_ipv4_mapped() {
+            Some(mapped) => IpAddr::V4(mapped),
+            None => IpAddr::V6(address),
+        },
+        address => address,
+    }
+}
+
+struct IpConnectionLimiter {
+    active: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl IpConnectionLimiter {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            active: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpConnectionPermit> {
+        let ip = canonical_ip(ip);
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let count = active.entry(ip).or_insert(0);
+        if *count >= MAX_TCP_CONNECTIONS_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(IpConnectionPermit {
+            limiter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct IpConnectionPermit {
+    limiter: Arc<IpConnectionLimiter>,
+    ip: IpAddr,
+}
+
+impl Drop for IpConnectionPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .limiter
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = active.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                active.remove(&self.ip);
+            }
+        }
+    }
+}
+
+fn next_backoff(consecutive: &mut u32) -> Duration {
+    let exponent = (*consecutive).min(7);
+    *consecutive = consecutive.saturating_add(1);
+    let millis = ERROR_BACKOFF_INITIAL_MS.saturating_mul(1u64 << exponent);
+    Duration::from_millis(millis.min(ERROR_BACKOFF_MAX_MS))
+}
+
+fn log_backoff_error(engine: &Engine, consecutive: u32, context: &str, error: &std::io::Error) {
+    if consecutive == 0 || consecutive.is_power_of_two() {
+        engine.log_error(&format!("{context}: {error}"));
+    }
+}
+
 fn spawn_udp(
     engine: Arc<Engine>,
     socket: UdpSocket,
     permits: Arc<Semaphore>,
     stopped: Arc<AtomicBool>,
+    done: std_mpsc::Sender<()>,
 ) -> JoinHandle<()> {
     let receiver = engine.runtime().handle().clone();
     receiver.spawn(async move {
+        let _done = done;
         let socket = Arc::new(socket);
         let mut buffer = vec![0u8; UDP_BUFFER];
         let (replies, mut answered) = mpsc::channel::<(Vec<u8>, SocketAddr)>(MAX_INFLIGHT);
+        let mut errors = 0u32;
         loop {
             if stopped.load(Ordering::Acquire) {
                 return;
@@ -239,8 +334,18 @@ fn spawn_udp(
             tokio::select! {
                 received = socket.recv_from(&mut buffer) => {
                     let (read, peer) = match received {
-                        Ok(received) => received,
-                        Err(_) => continue,
+                        Ok(received) => {
+                            errors = 0;
+                            received
+                        }
+                        Err(error) => {
+                            if stopped.load(Ordering::Acquire) {
+                                return;
+                            }
+                            log_backoff_error(&engine, errors, "Standalone UDP receive", &error);
+                            tokio::time::sleep(next_backoff(&mut errors)).await;
+                            continue;
+                        }
                     };
                     if !engine.allow_client(rate_addr(peer).as_ref(), crate::resolver::now_ns()) {
                         continue;
@@ -292,26 +397,44 @@ fn spawn_tcp(
     listener: TcpListener,
     permits: Arc<Semaphore>,
     stopped: Arc<AtomicBool>,
+    connections: Arc<IpConnectionLimiter>,
+    done: std_mpsc::Sender<()>,
 ) -> JoinHandle<()> {
     let receiver = engine.runtime().handle().clone();
     receiver.spawn(async move {
+        let _done = done;
+        let mut errors = 0u32;
         loop {
             if stopped.load(Ordering::Acquire) {
                 return;
             }
             let (stream, peer) = match listener.accept().await {
-                Ok(accepted) => accepted,
-                Err(_) => continue,
+                Ok(accepted) => {
+                    errors = 0;
+                    accepted
+                }
+                Err(error) => {
+                    if stopped.load(Ordering::Acquire) {
+                        return;
+                    }
+                    log_backoff_error(&engine, errors, "Standalone TCP accept", &error);
+                    tokio::time::sleep(next_backoff(&mut errors)).await;
+                    continue;
+                }
             };
             if !engine.allow_client(rate_addr(peer).as_ref(), crate::resolver::now_ns()) {
                 continue;
             }
+            let Some(ip_permit) = connections.try_acquire(peer.ip()) else {
+                continue;
+            };
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 continue;
             };
             let engine = Arc::clone(&engine);
             tokio::spawn(async move {
                 let _permit = permit;
+                let _ip_permit = ip_permit;
                 let _ = serve_tcp_connection(engine, stream, peer, crate::dns::APP_NAME).await;
             });
         }
@@ -459,5 +582,43 @@ mod tests {
             .expect("server task exits")
             .expect("join");
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn per_ip_connection_limit_releases_slots() {
+        let limiter = IpConnectionLimiter::new();
+        let ip: IpAddr = "10.0.0.1".parse().expect("ip");
+        let permits: Vec<_> = (0..MAX_TCP_CONNECTIONS_PER_IP)
+            .map(|_| limiter.try_acquire(ip).expect("within limit"))
+            .collect();
+        assert!(limiter.try_acquire(ip).is_none());
+        assert!(limiter
+            .try_acquire("10.0.0.2".parse().expect("other ip"))
+            .is_some());
+        drop(permits);
+        assert!(limiter.try_acquire(ip).is_some());
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_connections_share_the_ipv4_limit() {
+        let limiter = IpConnectionLimiter::new();
+        let ipv4: IpAddr = "10.0.0.1".parse().expect("ipv4");
+        let mapped: IpAddr = "::ffff:10.0.0.1".parse().expect("mapped");
+        let _permits: Vec<_> = (0..MAX_TCP_CONNECTIONS_PER_IP)
+            .map(|_| limiter.try_acquire(ipv4).expect("within limit"))
+            .collect();
+        assert!(limiter.try_acquire(mapped).is_none());
+    }
+
+    #[test]
+    fn error_backoff_grows_and_caps() {
+        let mut errors = 0;
+        assert_eq!(next_backoff(&mut errors), Duration::from_millis(5));
+        assert_eq!(next_backoff(&mut errors), Duration::from_millis(10));
+        assert_eq!(next_backoff(&mut errors), Duration::from_millis(20));
+        for _ in 0..20 {
+            next_backoff(&mut errors);
+        }
+        assert_eq!(next_backoff(&mut errors), Duration::from_millis(500));
     }
 }

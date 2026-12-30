@@ -13,7 +13,7 @@ const STATUS_PREFIX_LENGTH: u32 = 4;
 
 #[no_mangle]
 pub extern "C" fn diting_dns64_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -24,42 +24,48 @@ pub unsafe extern "C" fn diting_dns64_new(
     out: *mut *mut Engine,
     out_index: *mut u32,
 ) -> u32 {
-    if out.is_null() {
-        return 1;
-    }
-    let Some(data) = slice_from(prefixes, prefixes_len) else {
-        return 1;
-    };
-    let Ok(decoded) = decode_prefixes(data) else {
-        return 2;
-    };
-    match Engine::new(enabled != 0, &decoded) {
-        Ok(engine) => {
-            *out = Box::into_raw(Box::new(engine));
-            0
+    diting_ffi_core::guard(1, || {
+        if out.is_null() {
+            return 1;
         }
-        Err(rejection) => {
-            if !out_index.is_null() {
-                *out_index = rejection.index as u32;
+        let Some(data) = slice_from(prefixes, prefixes_len) else {
+            return 1;
+        };
+        let Ok(decoded) = decode_prefixes(data) else {
+            return 2;
+        };
+        match Engine::new(enabled != 0, &decoded) {
+            Ok(engine) => {
+                *out = Box::into_raw(Box::new(engine));
+                0
             }
-            match rejection.error {
-                crate::prefix::PrefixError::Parse => STATUS_PREFIX_PARSE,
-                crate::prefix::PrefixError::Length => STATUS_PREFIX_LENGTH,
+            Err(rejection) => {
+                if !out_index.is_null() {
+                    *out_index = u32::try_from(rejection.index).unwrap_or(u32::MAX);
+                }
+                match rejection.error {
+                    crate::prefix::PrefixError::Parse => STATUS_PREFIX_PARSE,
+                    crate::prefix::PrefixError::Length => STATUS_PREFIX_LENGTH,
+                }
             }
         }
-    }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns64_free(handle: *mut Engine) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns64_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[no_mangle]
@@ -68,16 +74,18 @@ pub unsafe extern "C" fn diting_dns64_info(
     out_enabled: *mut u8,
     out_prefixes: *mut u32,
 ) -> u32 {
-    let Some(engine) = handle.as_ref() else {
-        return 1;
-    };
-    if !out_enabled.is_null() {
-        *out_enabled = u8::from(engine.is_enabled());
-    }
-    if !out_prefixes.is_null() {
-        *out_prefixes = engine.prefix_count() as u32;
-    }
-    0
+    diting_ffi_core::guard(1, || {
+        let Some(engine) = handle.as_ref() else {
+            return 1;
+        };
+        if !out_enabled.is_null() {
+            *out_enabled = u8::from(engine.is_enabled());
+        }
+        if !out_prefixes.is_null() {
+            *out_prefixes = u32::try_from(engine.prefix_count()).unwrap_or(u32::MAX);
+        }
+        0
+    })
 }
 
 #[no_mangle]
@@ -87,13 +95,15 @@ pub unsafe extern "C" fn diting_dns64_embed(
     v4_len: usize,
     out: *mut u8,
 ) -> u32 {
-    let Some(engine) = handle.as_ref() else {
-        return 1;
-    };
-    let Some(v4) = v4_address(v4, v4_len) else {
-        return 1;
-    };
-    write_bytes(out, &engine.map(v4))
+    diting_ffi_core::guard(1, || {
+        let Some(engine) = handle.as_ref() else {
+            return 1;
+        };
+        let Some(v4) = v4_address(v4, v4_len) else {
+            return 1;
+        };
+        write_bytes(out, &engine.map(v4))
+    })
 }
 
 #[no_mangle]
@@ -104,20 +114,22 @@ pub unsafe extern "C" fn diting_dns64_embed_net(
     v4_len: usize,
     out: *mut u8,
 ) -> u32 {
-    let Some(prefix) = slice_from(prefix, 16) else {
-        return 1;
-    };
-    let Ok(addr) = <[u8; 16]>::try_from(prefix) else {
-        return 1;
-    };
-    let Some(v4) = v4_address(v4, v4_len) else {
-        return 1;
-    };
-    let candidate = Prefix { addr, ones };
-    if !DNS64_PREFIX_LENGTHS.contains(&ones) {
-        return STATUS_PREFIX_LENGTH;
-    }
-    write_bytes(out, &candidate.embed(v4))
+    diting_ffi_core::guard(1, || {
+        let Some(prefix) = slice_from(prefix, 16) else {
+            return 1;
+        };
+        let Ok(addr) = <[u8; 16]>::try_from(prefix) else {
+            return 1;
+        };
+        let Some(v4) = v4_address(v4, v4_len) else {
+            return 1;
+        };
+        let candidate = Prefix { addr, ones };
+        if !DNS64_PREFIX_LENGTHS.contains(&ones) {
+            return STATUS_PREFIX_LENGTH;
+        }
+        write_bytes(out, &candidate.embed(v4))
+    })
 }
 
 #[no_mangle]
@@ -128,18 +140,20 @@ pub unsafe extern "C" fn diting_dns64_synthesize(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(engine) = handle.as_ref() else {
-        return 1;
-    };
-    let address = if v4_len == 0 {
-        None
-    } else {
-        match v4_address(v4, v4_len) {
-            Some(v4) => Some(v4),
-            None => return 1,
-        }
-    };
-    write_payload(encode_result(&engine.synthesize(address)), out_ptr, out_len)
+    diting_ffi_core::guard(1, || {
+        let Some(engine) = handle.as_ref() else {
+            return 1;
+        };
+        let address = if v4_len == 0 {
+            None
+        } else {
+            match v4_address(v4, v4_len) {
+                Some(v4) => Some(v4),
+                None => return 1,
+            }
+        };
+        write_payload(encode_result(&engine.synthesize(address)), out_ptr, out_len)
+    })
 }
 
 #[no_mangle]
@@ -149,17 +163,19 @@ pub unsafe extern "C" fn diting_dns64_excluded(
     address_len: usize,
     out: *mut u8,
 ) -> u32 {
-    let Some(engine) = handle.as_ref() else {
-        return 1;
-    };
-    let Some(bytes) = slice_from(address, address_len) else {
-        return 1;
-    };
-    if out.is_null() {
-        return 1;
-    }
-    *out = u8::from(engine.excluded(bytes));
-    0
+    diting_ffi_core::guard(1, || {
+        let Some(engine) = handle.as_ref() else {
+            return 1;
+        };
+        let Some(bytes) = slice_from(address, address_len) else {
+            return 1;
+        };
+        if out.is_null() {
+            return 1;
+        }
+        *out = u8::from(engine.excluded(bytes));
+        0
+    })
 }
 
 #[no_mangle]
@@ -169,21 +185,23 @@ pub unsafe extern "C" fn diting_dns64_has_valid(
     data_len: usize,
     out: *mut u8,
 ) -> u32 {
-    let Some(engine) = handle.as_ref() else {
-        return 1;
-    };
-    let Some(payload) = slice_from(data, data_len) else {
-        return 1;
-    };
-    let Ok(addresses) = decode_addresses(payload) else {
-        return 2;
-    };
-    if out.is_null() {
-        return 1;
-    }
-    let borrowed: Vec<&[u8]> = addresses.iter().map(Vec::as_slice).collect();
-    *out = u8::from(engine.has_valid_aaaa(&borrowed));
-    0
+    diting_ffi_core::guard(1, || {
+        let Some(engine) = handle.as_ref() else {
+            return 1;
+        };
+        let Some(payload) = slice_from(data, data_len) else {
+            return 1;
+        };
+        let Ok(addresses) = decode_addresses(payload) else {
+            return 2;
+        };
+        if out.is_null() {
+            return 1;
+        }
+        let borrowed: Vec<&[u8]> = addresses.iter().map(Vec::as_slice).collect();
+        *out = u8::from(engine.has_valid_aaaa(&borrowed));
+        0
+    })
 }
 
 unsafe fn write_bytes(out: *mut u8, bytes: &[u8]) -> u32 {

@@ -13,19 +13,23 @@ const MAGIC: u32 = u32::from_le_bytes(*b"DFL1");
 
 #[no_mangle]
 pub extern "C" fn diting_flow_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
 pub extern "C" fn diting_flow_new(capacity: usize) -> *mut FlowTable {
-    Box::into_raw(Box::new(FlowTable::new(capacity)))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(FlowTable::new(capacity)))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_flow_free(handle: *mut FlowTable) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
@@ -34,30 +38,34 @@ pub unsafe extern "C" fn diting_flow_record(
     text: *const u8,
     len: usize,
 ) -> i32 {
-    let Some(table) = handle.as_mut() else {
-        return -2;
-    };
-    let Ok(request) = serde_json::from_slice::<Value>(input_at(text, len)) else {
-        return -1;
-    };
-    let Some(event) = payload::decode_event(&request) else {
-        return -1;
-    };
-    table.record(event);
-    0
+    diting_ffi_core::guard(-1, || {
+        let Some(table) = handle.as_mut() else {
+            return -2;
+        };
+        let Ok(request) = serde_json::from_slice::<Value>(input_at(text, len)) else {
+            return -1;
+        };
+        let Some(event) = payload::decode_event(&request) else {
+            return -1;
+        };
+        table.record(event);
+        0
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_flow_reset(handle: *mut FlowTable) -> u32 {
-    if let Some(table) = handle.as_mut() {
-        table.reset();
-    }
-    0
+    diting_ffi_core::guard(0, || {
+        if let Some(table) = handle.as_mut() {
+            table.reset();
+        }
+        0
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_flow_len(handle: *const FlowTable) -> usize {
-    handle.as_ref().map_or(0, FlowTable::len)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, FlowTable::len))
 }
 
 #[no_mangle]
@@ -67,25 +75,29 @@ pub unsafe extern "C" fn diting_flow_snapshot(
     len: usize,
     out_len: *mut usize,
 ) -> *mut u8 {
-    let Some(table) = handle.as_ref() else {
-        return respond(None, out_len);
-    };
-    let Ok(request) = serde_json::from_slice::<Value>(input_at(text, len)) else {
-        return respond(None, out_len);
-    };
-    let json = table
-        .snapshot(payload::since_seq(&request), payload::limit(&request))
-        .to_json();
-    let mut bytes = Vec::with_capacity(8 + json.len());
-    bytes.extend_from_slice(&MAGIC.to_le_bytes());
-    bytes.extend_from_slice(&ABI_VERSION.to_le_bytes());
-    bytes.extend_from_slice(json.as_bytes());
-    respond(Some(bytes), out_len)
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        let Some(table) = handle.as_ref() else {
+            return respond(None, out_len);
+        };
+        let Ok(request) = serde_json::from_slice::<Value>(input_at(text, len)) else {
+            return respond(None, out_len);
+        };
+        let json = table
+            .snapshot(payload::since_seq(&request), payload::limit(&request))
+            .to_json();
+        let mut bytes = Vec::with_capacity(8 + json.len());
+        bytes.extend_from_slice(&MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&ABI_VERSION.to_le_bytes());
+        bytes.extend_from_slice(json.as_bytes());
+        respond(Some(bytes), out_len)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_flow_free_bytes(pointer: *mut u8, size: usize) {
-    free_owned(pointer, size);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, size);
+    })
 }
 
 #[cfg(test)]

@@ -98,3 +98,24 @@ fn policy_failure_trips_immediately_and_zero_weight_counts_once() {
     assert_eq!(stats.failure_count(), CIRCUIT_TRIP_THRESHOLD);
     assert!(!stats.allow_attempt(0));
 }
+
+#[test]
+fn huge_failure_weight_is_closed_form_and_extreme_times_are_saturating() {
+    let stats = ProviderStats::new();
+    stats.record_failure_weight(u32::MAX, i64::MAX);
+    assert_eq!(stats.failure_count(), u32::MAX);
+    let snapshot = stats.snapshot();
+    assert!(snapshot.fail_rate.is_finite());
+    assert!(snapshot.fail_rate <= 1.0);
+    assert!(stats.score(i64::MIN) >= 0);
+    assert!(!stats.allow_attempt(i64::MIN));
+}
+
+#[test]
+fn negative_rtt_and_elapsed_never_produce_a_negative_ewma() {
+    let stats = ProviderStats::new();
+    stats.record_success(-5, 0);
+    assert!(stats.snapshot().ewma_rtt_ns >= 0);
+    stats.record_censored(-10);
+    assert!(stats.snapshot().ewma_rtt_ns >= 0);
+}

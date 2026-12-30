@@ -16,7 +16,7 @@ const STATUS_OK: u32 = 0;
 
 #[no_mangle]
 pub extern "C" fn diting_proxy_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -26,23 +26,27 @@ pub unsafe extern "C" fn diting_proxy_call(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if out.is_null() || out_len.is_null() || (request.is_null() && request_len != 0) {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let payload = if request_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(request, request_len)
-    };
-    let Some(decoded) = decode_request(payload) else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    write_owned(encode_response(handle(decoded)), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() || out_len.is_null() || (request.is_null() && request_len != 0) {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let payload = if request_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(request, request_len)
+        };
+        let Some(decoded) = decode_request(payload) else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        write_owned(encode_response(handle(decoded)), out, out_len)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_proxy_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[cfg(test)]

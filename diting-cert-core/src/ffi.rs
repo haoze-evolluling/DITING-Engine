@@ -193,8 +193,8 @@ impl PayloadWriter {
     }
 
     fn text(&mut self, value: &str) {
-        self.buffer
-            .extend_from_slice(&(value.len() as u32).to_le_bytes());
+        let length = u32::try_from(value.len()).unwrap_or(u32::MAX);
+        self.buffer.extend_from_slice(&length.to_le_bytes());
         self.buffer.extend_from_slice(value.as_bytes());
     }
 

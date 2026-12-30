@@ -256,3 +256,16 @@ fn a_null_pool_is_an_empty_pool() {
         diting_upstream_free_bytes(ptr::null_mut(), 0);
     }
 }
+
+#[test]
+fn frame_caps_an_oversized_output_capacity() {
+    let query = b"abcd";
+    let mut out = [0u8; 6];
+    unsafe {
+        let written =
+            diting_upstream_frame(query.as_ptr(), query.len(), out.as_mut_ptr(), usize::MAX);
+        assert_eq!(written, 6);
+        assert_eq!(&out[..2], &4u16.to_be_bytes());
+        assert_eq!(&out[2..], query);
+    }
+}

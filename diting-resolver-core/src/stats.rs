@@ -25,6 +25,7 @@ pub const CIRCUIT_BASE_COOLDOWN_NS: i64 = 5_000_000_000;
 pub const CIRCUIT_MAX_COOLDOWN_NS: i64 = 60_000_000_000;
 pub const CIRCUIT_MAX_SHIFT: u32 = 6;
 pub const PROBE_CLAIM_STALE_NS: i64 = 10_000_000_000;
+const LINEAR_FAILURE_WEIGHT_LIMIT: u32 = 1_024;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct State {
@@ -59,17 +60,18 @@ impl State {
     }
 
     fn observe_rtt(&mut self, rtt_ns: i64) {
+        let rtt_ns = rtt_ns.max(0);
         if self.sample_count == 0 {
             self.ewma_rtt_ns = rtt_ns;
             self.rtt_var_ns = rtt_ns / 2;
         } else {
-            let dev = (rtt_ns - self.ewma_rtt_ns).abs();
+            let dev = rtt_ns.saturating_sub(self.ewma_rtt_ns).abs();
             self.rtt_var_ns =
                 ((1.0 - RTT_VAR_BETA) * self.rtt_var_ns as f64 + RTT_VAR_BETA * dev as f64) as i64;
             self.ewma_rtt_ns =
                 ((1.0 - EWMA_ALPHA) * self.ewma_rtt_ns as f64 + EWMA_ALPHA * rtt_ns as f64) as i64;
         }
-        self.sample_count += 1;
+        self.sample_count = self.sample_count.saturating_add(1);
     }
 
     fn score_at(&self, now_ns: i64) -> i64 {
@@ -82,7 +84,7 @@ impl State {
                 penalty = FAILURE_PENALTY_MAX_NS;
             }
             if self.last_failure_ns != 0 {
-                let since = now_ns - self.last_failure_ns;
+                let since = now_ns.saturating_sub(self.last_failure_ns);
                 if since > 0 {
                     let decay = (-(since as f64) / FAILURE_PENALTY_HALF_LIFE_NS).exp2();
                     penalty = (penalty as f64 * decay) as i64;
@@ -164,8 +166,13 @@ impl ProviderStats {
         state.failure_count = state.failure_count.saturating_add(weight);
         state.total_failures = state.total_failures.saturating_add(u64::from(weight));
         state.probe_in_flight = false;
-        for _ in 0..weight {
-            state.fail_rate = (1.0 - FAIL_RATE_ALPHA) * state.fail_rate + FAIL_RATE_ALPHA;
+        if weight <= LINEAR_FAILURE_WEIGHT_LIMIT {
+            for _ in 0..weight {
+                state.fail_rate = (1.0 - FAIL_RATE_ALPHA) * state.fail_rate + FAIL_RATE_ALPHA;
+            }
+        } else {
+            let decay = (1.0 - FAIL_RATE_ALPHA).powf(f64::from(weight));
+            state.fail_rate = 1.0 - decay * (1.0 - state.fail_rate);
         }
         if state.failure_count >= CIRCUIT_TRIP_THRESHOLD {
             let shift = (state.failure_count - CIRCUIT_TRIP_THRESHOLD).min(CIRCUIT_MAX_SHIFT);
@@ -195,6 +202,7 @@ impl ProviderStats {
     pub fn record_censored(&self, elapsed_ns: i64) {
         let mut state = self.write();
         state.probe_in_flight = false;
+        let elapsed_ns = elapsed_ns.max(0);
         if state.sample_count > 0 && elapsed_ns <= state.ewma_rtt_ns {
             return;
         }

@@ -29,6 +29,7 @@ pub struct Limits {
     pub flow_buffer_bytes: usize,
     pub udp_slots: usize,
     pub tcp_idle: Duration,
+    pub udp_idle: Duration,
     pub keepalive: Option<Duration>,
 }
 
@@ -45,6 +46,7 @@ impl Default for Limits {
             flow_buffer_bytes: 128 * 1024,
             udp_slots: 32,
             tcp_idle: Duration::from_secs(300),
+            udp_idle: Duration::from_secs(60),
             keepalive: Some(Duration::from_secs(28)),
         }
     }
@@ -56,9 +58,9 @@ pub struct Netstack {
     pub(super) sockets: SocketSet<'static>,
     pub(super) limits: Limits,
     pub(super) tcp: BTreeMap<TcpKey, TcpFlow>,
-    pub(super) udp: BTreeMap<u16, UdpBinding>,
+    pub(super) udp: BTreeMap<(IpAddress, u16), UdpBinding>,
     pub(super) tcp_ready: VecDeque<TcpKey>,
-    pub(super) udp_ready: VecDeque<u16>,
+    pub(super) udp_ready: VecDeque<(IpAddress, u16)>,
     pub(super) datagrams: VecDeque<UdpDatagram>,
     pub(super) opened: VecDeque<TcpKey>,
     pub(super) expire_scratch: Vec<TcpKey>,
@@ -264,7 +266,7 @@ impl Netstack {
                     self.stats.malformed += 1;
                     return;
                 }
-                self.ensure_udp(dst_port);
+                self.ensure_udp(dst, dst_port, now);
             }
             _ => {}
         }

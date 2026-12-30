@@ -238,6 +238,7 @@ impl Netstack {
             self.mark_tcp_dirty(key);
         }
         self.expire_scratch = expired;
+        self.expire_idle_udp(now);
     }
 
     pub(super) fn open_tcp(&mut self, key: TcpKey, now: Instant) {

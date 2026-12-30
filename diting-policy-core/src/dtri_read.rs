@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-
-use memmap2::Mmap;
 
 const MAGIC: u32 = 0x4454_5249;
 const VERSION: u32 = 1;
@@ -12,8 +11,7 @@ const NODE_SIZE: usize = 12;
 const EDGE_SIZE: usize = 12;
 
 pub struct DtriReader {
-    _file: File,
-    map: Mmap,
+    data: Vec<u8>,
     file_path: String,
     mod_time: i64,
     size: u64,
@@ -27,8 +25,18 @@ pub struct DtriReader {
 }
 
 fn be_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let slice = data.get(offset..offset + 4)?;
+    let end = offset.checked_add(4)?;
+    let slice = data.get(offset..end)?;
     Some(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn mod_time_of(metadata: &std::fs::Metadata) -> i64 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|delta| i64::try_from(delta.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 impl DtriReader {
@@ -41,33 +49,55 @@ impl DtriReader {
         let metadata = file
             .metadata()
             .map_err(|error| format!("failed to stat DTRI file {path}: {error}"))?;
+        DtriReader::from_file(path, file, metadata)
+    }
+
+    fn from_file(
+        path: &str,
+        mut file: File,
+        metadata: std::fs::Metadata,
+    ) -> Result<DtriReader, String> {
         let size = metadata.len();
         if size < HEADER_SIZE as u64 {
             return Err(format!("file {path} too small to be a valid DTRI"));
         }
-        let map = unsafe { Mmap::map(&file) }
-            .map_err(|error| format!("mmap failed for {path}: {error}"))?;
-        let data: &[u8] = &map;
+        let capacity =
+            usize::try_from(size).map_err(|_| format!("DTRI file {path} is too large to read"))?;
+        let mut data = Vec::with_capacity(capacity);
+        file.read_to_end(&mut data)
+            .map_err(|error| format!("failed to read DTRI file {path}: {error}"))?;
+        let after = file
+            .metadata()
+            .map_err(|error| format!("failed to stat DTRI file {path}: {error}"))?;
+        if data.len() as u64 != size
+            || after.len() != size
+            || after.modified().ok() != metadata.modified().ok()
+        {
+            return Err(format!("DTRI file {path} changed while reading"));
+        }
 
-        let magic = be_u32(data, 0).ok_or_else(|| format!("corrupted DTRI file {path}"))?;
+        let magic = be_u32(&data, 0).ok_or_else(|| format!("corrupted DTRI file {path}"))?;
         if magic != MAGIC {
             return Err(format!(
                 "invalid DTRI magic: expected {MAGIC:X}, got {magic:X}"
             ));
         }
-        let version = be_u32(data, 4).ok_or_else(|| format!("corrupted DTRI file {path}"))?;
+        let version = be_u32(&data, 4).ok_or_else(|| format!("corrupted DTRI file {path}"))?;
         if version != VERSION {
             return Err(format!(
                 "invalid DTRI version: expected {VERSION}, got {version}"
             ));
         }
-        let nodes = be_u32(data, 8).unwrap_or(0) as usize;
-        let edges = be_u32(data, 12).unwrap_or(0) as usize;
-        let sources = be_u32(data, 16).unwrap_or(0) as usize;
-        let bloom_bits = be_u32(data, 20).unwrap_or(0) as i64;
-        let bloom_bytes = be_u32(data, 24).unwrap_or(0) as usize;
-        let labels_bytes = be_u32(data, 28).unwrap_or(0) as usize;
-        let sources_bytes = be_u32(data, 32).unwrap_or(0) as usize;
+        let nodes = be_u32(&data, 8).unwrap_or(0) as usize;
+        let edges = be_u32(&data, 12).unwrap_or(0) as usize;
+        let sources = be_u32(&data, 16).unwrap_or(0) as usize;
+        let bloom_bits = be_u32(&data, 20).unwrap_or(0) as i64;
+        let bloom_bytes = be_u32(&data, 24).unwrap_or(0) as usize;
+        let labels_bytes = be_u32(&data, 28).unwrap_or(0) as usize;
+        let sources_bytes = be_u32(&data, 32).unwrap_or(0) as usize;
+        if sources > sources_bytes / 4 {
+            return Err(format!("corrupted DTRI file {path}"));
+        }
 
         let node_offset = HEADER_SIZE
             .checked_add(bloom_bytes)
@@ -86,18 +116,23 @@ impl DtriReader {
         let source_end = source_offset
             .checked_add(sources_bytes)
             .ok_or_else(|| format!("corrupted DTRI file {path}"))?;
-        if source_end > data.len() || HEADER_SIZE + bloom_bytes > data.len() {
+        if source_end > data.len() || node_offset > data.len() {
             return Err(format!("corrupted DTRI file {path}"));
         }
 
         let mut source_names = vec![String::new(); sources];
         let mut cursor = source_offset;
         for name in source_names.iter_mut() {
-            let Some(length) = be_u32(data, cursor) else {
+            let Some(length) = be_u32(&data, cursor) else {
                 break;
             };
-            cursor += 4;
-            let end = cursor.saturating_add(length as usize);
+            let Some(next) = cursor.checked_add(4) else {
+                break;
+            };
+            cursor = next;
+            let Some(end) = cursor.checked_add(length as usize) else {
+                break;
+            };
             let Some(bytes) = data.get(cursor..end) else {
                 break;
             };
@@ -105,16 +140,10 @@ impl DtriReader {
             cursor = end;
         }
 
-        let mod_time = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|delta| delta.as_nanos() as i64)
-            .unwrap_or(0);
+        let mod_time = mod_time_of(&after);
 
         Ok(DtriReader {
-            _file: file,
-            map,
+            data,
             file_path: path.to_string(),
             mod_time,
             size,
@@ -129,7 +158,7 @@ impl DtriReader {
     }
 
     fn data(&self) -> &[u8] {
-        &self.map
+        &self.data
     }
 
     fn compare_edge(
@@ -144,7 +173,7 @@ impl DtriReader {
             .edge_offset
             .checked_add(edge_index.checked_mul(EDGE_SIZE)?)?;
         let offset = be_u32(data, base)? as usize;
-        let length = be_u32(data, base + 4)? as usize;
+        let length = be_u32(data, base.checked_add(4)?)? as usize;
         let target_len = end.checked_sub(start)?;
         let min_len = target_len.min(length);
         let label_base = self.label_offset.checked_add(offset)?;
@@ -157,19 +186,24 @@ impl DtriReader {
                 return Some(left - right);
             }
         }
-        Some(target_len as i32 - length as i32)
+        Some(match target_len.cmp(&length) {
+            std::cmp::Ordering::Less => -1,
+            std::cmp::Ordering::Equal => 0,
+            std::cmp::Ordering::Greater => 1,
+        })
     }
 
     fn find_child(&self, node: usize, domain: &[u8], start: usize, end: usize) -> Option<usize> {
         let data = self.data();
         let base = self.node_offset.checked_add(node.checked_mul(NODE_SIZE)?)?;
-        let first = be_u32(data, base + 4)? as usize;
-        let count = be_u32(data, base + 8)? as usize;
+        let first = be_u32(data, base.checked_add(4)?)? as usize;
+        let count = be_u32(data, base.checked_add(8)?)? as usize;
         if count == 0 {
             return None;
         }
+        let last = first.checked_add(count)?;
         let mut low = first as i64;
-        let mut high = (first + count) as i64 - 1;
+        let mut high = last as i64 - 1;
         while low <= high {
             let mid = ((low + high) >> 1) as usize;
             let cmp = self.compare_edge(mid, domain, start, end)?;
@@ -179,7 +213,7 @@ impl DtriReader {
                 low = mid as i64 + 1;
             } else {
                 let edge_base = self.edge_offset.checked_add(mid.checked_mul(EDGE_SIZE)?)?;
-                return Some(be_u32(data, edge_base + 8)? as usize);
+                return Some(be_u32(data, edge_base.checked_add(8)?)? as usize);
             }
         }
         None
@@ -200,7 +234,10 @@ impl DtriReader {
         if self.bloom_bits <= 0 || self.bloom_bytes == 0 {
             return true;
         }
-        let bloom = match self.data().get(HEADER_SIZE..HEADER_SIZE + self.bloom_bytes) {
+        let Some(bloom_end) = HEADER_SIZE.checked_add(self.bloom_bytes) else {
+            return true;
+        };
+        let bloom = match self.data().get(HEADER_SIZE..bloom_end) {
             Some(slice) => slice,
             None => return true,
         };
@@ -242,7 +279,7 @@ impl DtriReader {
         domain: &str,
         disabled: Option<&HashMap<String, ()>>,
     ) -> Option<&str> {
-        if self.map.is_empty() {
+        if self.data.is_empty() || self.node_offset > self.data.len() {
             return None;
         }
         let lowered = crate::text::go_lower(domain.trim_end_matches('.')).into_owned();
@@ -304,15 +341,13 @@ pub fn open_shared(path: &str) -> Result<Arc<DtriReader>, String> {
     if path.is_empty() {
         return Err("empty path".to_string());
     }
-    let metadata = std::fs::metadata(Path::new(path))
+    let file = File::open(Path::new(path))
+        .map_err(|error| format!("failed to open DTRI trie {path}: {error}"))?;
+    let metadata = file
+        .metadata()
         .map_err(|error| format!("failed to stat DTRI trie {path}: {error}"))?;
     let size = metadata.len();
-    let mod_time = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|delta| delta.as_nanos() as i64)
-        .unwrap_or(0);
+    let mod_time = mod_time_of(&metadata);
 
     let mut cache = registry().lock().unwrap_or_else(|error| error.into_inner());
     let reused = cache
@@ -332,7 +367,7 @@ pub fn open_shared(path: &str) -> Result<Arc<DtriReader>, String> {
         return Ok(reader);
     }
     cache.retain(|entry| entry.path != path);
-    let reader = Arc::new(DtriReader::open(path)?);
+    let reader = Arc::new(DtriReader::from_file(path, file, metadata)?);
     cache.insert(
         0,
         CacheEntry {
@@ -381,5 +416,22 @@ mod tests {
         let disabled = map_of(&["ads.example.com"]);
         assert_eq!(disabled.len(), 1);
         assert!(disabled.contains_key("ads.example.com"));
+    }
+
+    #[test]
+    fn corrupted_offsets_are_rejected_without_panicking() {
+        let path =
+            std::env::temp_dir().join(format!("diting-dtri-corrupt-{}.dtri", std::process::id()));
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+        bytes[4..8].copy_from_slice(&VERSION.to_be_bytes());
+        bytes[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        bytes[12..16].copy_from_slice(&u32::MAX.to_be_bytes());
+        std::fs::write(&path, &bytes).expect("write corrupted DTRI");
+        let error = DtriReader::open(path.to_str().expect("path"))
+            .err()
+            .expect("corrupted offsets are rejected");
+        let _ = std::fs::remove_file(&path);
+        assert!(error.contains("corrupted DTRI file"), "{error}");
     }
 }

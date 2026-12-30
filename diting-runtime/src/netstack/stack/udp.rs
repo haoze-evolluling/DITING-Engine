@@ -1,5 +1,6 @@
 use smoltcp::socket::udp;
-use smoltcp::wire::{IpEndpoint, IpListenEndpoint};
+use smoltcp::time::Instant;
+use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint};
 
 use crate::netstack::flow::{UdpBinding, UdpDatagram};
 
@@ -8,6 +9,8 @@ use super::Netstack;
 #[cfg(test)]
 #[path = "udp_send_tests.rs"]
 mod send_tests;
+
+type UdpKey = (IpAddress, u16);
 
 impl Netstack {
     pub fn udp_binding_count(&self) -> usize {
@@ -24,7 +27,7 @@ impl Netstack {
         peer: IpEndpoint,
         payload: &[u8],
     ) -> Result<(), UdpSendError> {
-        let Some(binding) = self.udp.get_mut(&local.port) else {
+        let Some(binding) = self.udp.get_mut(&(local.addr, local.port)) else {
             return Err(UdpSendError::NotBound);
         };
         let handle = binding.handle;
@@ -42,13 +45,22 @@ impl Netstack {
         Ok(())
     }
 
-    pub(super) fn ensure_udp(&mut self, port: u16) {
-        if let Some(binding) = self.udp.get_mut(&port) {
+    pub(super) fn ensure_udp(&mut self, local: IpAddress, port: u16, now: Instant) {
+        let key = (local, port);
+        if let Some(binding) = self.udp.get_mut(&key) {
+            binding.last_active = now;
             if !binding.queued {
                 binding.queued = true;
-                self.udp_ready.push_back(port);
+                self.udp_ready.push_back(key);
             }
             return;
+        }
+        if self.limits.max_udp_bindings == 0 {
+            self.stats.udp_rejected += 1;
+            return;
+        }
+        if self.udp.len() >= self.limits.max_udp_bindings {
+            self.expire_idle_udp(now);
         }
         if self.udp.len() >= self.limits.max_udp_bindings {
             self.stats.udp_rejected += 1;
@@ -65,7 +77,10 @@ impl Netstack {
                 vec![0u8; self.limits.udp_tx_bytes],
             ),
         );
-        let endpoint = IpListenEndpoint { addr: None, port };
+        let endpoint = IpListenEndpoint {
+            addr: Some(local),
+            port,
+        };
         if socket.bind(endpoint).is_err() {
             self.stats.udp_rejected += 1;
             return;
@@ -73,17 +88,38 @@ impl Netstack {
 
         let handle = self.sockets.add(socket);
         self.udp.insert(
-            port,
+            key,
             UdpBinding {
                 handle,
+                local,
                 port,
+                last_active: now,
                 rx_bytes: 0,
                 tx_bytes: 0,
                 queued: true,
             },
         );
-        self.udp_ready.push_back(port);
+        self.udp_ready.push_back(key);
         self.stats.udp_bound += 1;
+    }
+
+    fn remove_udp(&mut self, key: UdpKey) {
+        if let Some(binding) = self.udp.remove(&key) {
+            self.sockets.remove(binding.handle);
+        }
+    }
+
+    pub(super) fn expire_idle_udp(&mut self, now: Instant) {
+        let idle = self.limits.udp_idle;
+        let expired: Vec<UdpKey> = self
+            .udp
+            .iter()
+            .filter(|(_, binding)| now - binding.last_active >= idle)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.remove_udp(key);
+        }
     }
 
     pub(super) fn collect_udp(&mut self) {
@@ -93,21 +129,21 @@ impl Netstack {
         let udp = &mut self.udp;
         let stats = &mut self.stats;
 
-        while let Some(port) = pending.pop_front() {
-            let Some(binding) = udp.get_mut(&port) else {
+        while let Some(key) = pending.pop_front() {
+            let Some(binding) = udp.get_mut(&key) else {
                 continue;
             };
             if !binding.queued {
                 continue;
             }
             binding.queued = false;
+            let local = binding.local;
+            let port = binding.port;
             let socket = sockets.get_mut::<udp::Socket>(binding.handle);
             while let Ok((payload, metadata)) = socket.recv() {
-                let Some(local_address) = metadata.local_address else {
-                    continue;
-                };
+                let local_address = metadata.local_address.unwrap_or(local);
                 datagrams.push_back(UdpDatagram {
-                    local: IpEndpoint::new(local_address, binding.port),
+                    local: IpEndpoint::new(local_address, port),
                     peer: metadata.endpoint,
                     payload: payload.to_vec(),
                 });

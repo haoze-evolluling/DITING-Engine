@@ -98,7 +98,7 @@ impl FlowUidCache {
     }
 
     pub fn len(&self) -> u32 {
-        self.lock().len() as u32
+        u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -160,7 +160,7 @@ impl UidPackageCache {
     }
 
     pub fn len(&self) -> u32 {
-        self.lock().len() as u32
+        u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
     }
 
     pub fn is_empty(&self) -> bool {

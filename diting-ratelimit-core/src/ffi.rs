@@ -13,7 +13,7 @@ const STATUS_BAD_ARGUMENT: u32 = 0;
 
 #[no_mangle]
 pub extern "C" fn diting_ratelimit_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -22,18 +22,20 @@ pub unsafe extern "C" fn diting_ratelimit_new(
     config_len: usize,
     out: *mut *mut RateLimiter,
 ) -> u32 {
-    if out.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    *out = std::ptr::null_mut();
-    let Some(data) = slice_from(config, config_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let Ok(decoded) = decode_config(data) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    *out = Box::into_raw(Box::new(RateLimiter::new(&decoded)));
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if out.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        *out = std::ptr::null_mut();
+        let Some(data) = slice_from(config, config_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let Ok(decoded) = decode_config(data) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        *out = Box::into_raw(Box::new(RateLimiter::new(&decoded)));
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
@@ -42,29 +44,35 @@ pub unsafe extern "C" fn diting_ratelimit_configure(
     config: *const u8,
     config_len: usize,
 ) -> u32 {
-    let Some(limiter) = handle.as_ref() else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let Some(data) = slice_from(config, config_len) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let Ok(decoded) = decode_config(data) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    limiter.configure(&decoded);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(limiter) = handle.as_ref() else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let Some(data) = slice_from(config, config_len) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let Ok(decoded) = decode_config(data) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        limiter.configure(&decoded);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_ratelimit_free(handle: *mut RateLimiter) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_ratelimit_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[no_mangle]
@@ -75,26 +83,30 @@ pub unsafe extern "C" fn diting_ratelimit_allow(
     now_ns: i64,
     max_buckets: u32,
 ) -> i32 {
-    let Some(limiter) = handle.as_ref() else {
-        return 1;
-    };
-    if address_len == 0 {
-        return i32::from(limiter.allow(None, now_ns, max_buckets));
-    }
-    let Some(bytes) = slice_from(address, address_len) else {
-        return -1;
-    };
-    let Some(address) = Addr::from_bytes(bytes) else {
-        return -1;
-    };
-    i32::from(limiter.allow(Some(&address), now_ns, max_buckets))
+    diting_ffi_core::guard(-1, || {
+        let Some(limiter) = handle.as_ref() else {
+            return 1;
+        };
+        if address_len == 0 {
+            return i32::from(limiter.allow(None, now_ns, max_buckets));
+        }
+        let Some(bytes) = slice_from(address, address_len) else {
+            return -1;
+        };
+        let Some(address) = Addr::from_bytes(bytes) else {
+            return -1;
+        };
+        i32::from(limiter.allow(Some(&address), now_ns, max_buckets))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_ratelimit_cleanup(handle: *const RateLimiter, now_ns: i64) {
-    if let Some(limiter) = handle.as_ref() {
-        limiter.cleanup_idle(now_ns);
-    }
+    diting_ffi_core::guard((), || {
+        if let Some(limiter) = handle.as_ref() {
+            limiter.cleanup_idle(now_ns);
+        }
+    })
 }
 
 #[no_mangle]
@@ -103,11 +115,13 @@ pub unsafe extern "C" fn diting_ratelimit_info(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(limiter) = handle.as_ref() else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    write_payload(encode_info(&limiter.info()), out_ptr, out_len);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(limiter) = handle.as_ref() else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        write_payload(encode_info(&limiter.info()), out_ptr, out_len);
+        STATUS_OK
+    })
 }
 
 #[cfg(test)]

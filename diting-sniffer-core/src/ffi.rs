@@ -14,7 +14,7 @@ const STATUS_OK: u32 = 0;
 
 #[no_mangle]
 pub extern "C" fn diting_sniffer_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -24,16 +24,20 @@ pub unsafe extern "C" fn diting_sniffer_classify(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    let Some(data) = bytes_argument(data, length) else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    let sniffed = classify(data);
-    write_owned(encode(sniffed.kind as u8, &sniffed.host), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(data) = bytes_argument(data, length) else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        let sniffed = classify(data);
+        write_owned(encode(sniffed.kind as u8, &sniffed.host), out, out_len)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_sniffer_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[cfg(test)]

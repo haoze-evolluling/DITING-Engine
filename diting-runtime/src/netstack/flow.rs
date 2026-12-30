@@ -4,7 +4,7 @@ use std::sync::Arc;
 use smoltcp::iface::SocketHandle;
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant;
-use smoltcp::wire::IpEndpoint;
+use smoltcp::wire::{IpAddress, IpEndpoint};
 use tokio::sync::Semaphore;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,7 +127,9 @@ impl TcpFlow {
 
 pub(crate) struct UdpBinding {
     pub(crate) handle: SocketHandle,
+    pub(crate) local: IpAddress,
     pub(crate) port: u16,
+    pub(crate) last_active: Instant,
     pub(crate) rx_bytes: u64,
     pub(crate) tx_bytes: u64,
     pub(crate) queued: bool,

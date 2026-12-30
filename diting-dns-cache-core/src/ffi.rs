@@ -22,7 +22,7 @@ const GET_BAD_ARGS: u32 = 3;
 
 #[no_mangle]
 pub extern "C" fn diting_dns_cache_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
@@ -35,27 +35,29 @@ pub unsafe extern "C" fn diting_dns_cache_question_key(
     qtype_out: *mut u16,
     qclass_out: *mut u16,
 ) -> isize {
-    if out.is_null() || out_cap == 0 {
-        return LENGTH_INVALID;
-    }
-    if name_len_out.is_null() || qtype_out.is_null() || qclass_out.is_null() {
-        return LENGTH_INVALID;
-    }
-    let Some(data) = input(wire, wire_len) else {
-        return LENGTH_INVALID;
-    };
-    let mut scratch = [0u8; wire::MAX_KEY_LEN];
-    let Some(parts) = wire::write_question_key(data, &mut scratch) else {
-        return LENGTH_INVALID;
-    };
-    if parts.key_len > out_cap {
-        return LENGTH_TOO_SMALL;
-    }
-    std::ptr::copy_nonoverlapping(scratch.as_ptr(), out, parts.key_len);
-    *name_len_out = parts.name_len as u32;
-    *qtype_out = parts.qtype;
-    *qclass_out = parts.qclass;
-    parts.key_len as isize
+    diting_ffi_core::guard(LENGTH_INVALID, || {
+        if out.is_null() || out_cap == 0 {
+            return LENGTH_INVALID;
+        }
+        if name_len_out.is_null() || qtype_out.is_null() || qclass_out.is_null() {
+            return LENGTH_INVALID;
+        }
+        let Some(data) = input(wire, wire_len) else {
+            return LENGTH_INVALID;
+        };
+        let mut scratch = [0u8; wire::MAX_KEY_LEN];
+        let Some(parts) = wire::write_question_key(data, &mut scratch) else {
+            return LENGTH_INVALID;
+        };
+        if parts.key_len > out_cap {
+            return LENGTH_TOO_SMALL;
+        }
+        std::ptr::copy_nonoverlapping(scratch.as_ptr(), out, parts.key_len);
+        *name_len_out = u32::try_from(parts.name_len).unwrap_or(u32::MAX);
+        *qtype_out = parts.qtype;
+        *qclass_out = parts.qclass;
+        isize::try_from(parts.key_len).unwrap_or(LENGTH_INVALID)
+    })
 }
 
 #[no_mangle]
@@ -66,43 +68,49 @@ pub unsafe extern "C" fn diting_dns_cache_new(
     message_out: *mut *mut u8,
     message_len: *mut usize,
 ) -> *mut Cache {
-    if flags_out.is_null() || message_out.is_null() || message_len.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Some(data) = input(config, config_len) else {
-        write_payload(
-            message("config pointer is null".to_string()),
-            message_out,
-            message_len,
-        );
-        return std::ptr::null_mut();
-    };
-    let normalized = match decode_config(data) {
-        Ok(config) => config.normalized(),
-        Err(error) => {
-            write_payload(message(error), message_out, message_len);
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        if flags_out.is_null() || message_out.is_null() || message_len.is_null() {
             return std::ptr::null_mut();
         }
-    };
-    *flags_out = normalized.flags();
-    write_payload(Vec::new(), message_out, message_len);
-    let cache = Cache::new(normalized);
-    std::sync::Arc::into_raw(cache) as *mut Cache
+        let Some(data) = input(config, config_len) else {
+            write_payload(
+                message("config pointer is null".to_string()),
+                message_out,
+                message_len,
+            );
+            return std::ptr::null_mut();
+        };
+        let normalized = match decode_config(data) {
+            Ok(config) => config.normalized(),
+            Err(error) => {
+                write_payload(message(error), message_out, message_len);
+                return std::ptr::null_mut();
+            }
+        };
+        *flags_out = normalized.flags();
+        write_payload(Vec::new(), message_out, message_len);
+        let cache = Cache::new(normalized);
+        std::sync::Arc::into_raw(cache) as *mut Cache
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_cache_free(handle: *mut Cache) {
-    if handle.is_null() {
-        return;
-    }
-    drop(std::sync::Arc::from_raw(handle as *const Cache));
+    diting_ffi_core::guard((), || {
+        if handle.is_null() {
+            return;
+        }
+        drop(std::sync::Arc::from_raw(handle as *const Cache));
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_cache_close(handle: *mut Cache) {
-    if let Some(cache) = handle.as_ref() {
-        cache.close();
-    }
+    diting_ffi_core::guard((), || {
+        if let Some(cache) = handle.as_ref() {
+            cache.close();
+        }
+    })
 }
 
 #[no_mangle]
@@ -114,40 +122,44 @@ pub unsafe extern "C" fn diting_dns_cache_update_policy(
     message_out: *mut *mut u8,
     message_len: *mut usize,
 ) -> u32 {
-    let Some(cache) = handle.as_ref() else {
-        return STATUS_BAD_ARGS;
-    };
-    if flags_out.is_null() || message_out.is_null() || message_len.is_null() {
-        return STATUS_BAD_ARGS;
-    }
-    let Some(data) = input(config, config_len) else {
-        write_payload(
-            message("config pointer is null".to_string()),
-            message_out,
-            message_len,
-        );
-        return STATUS_BAD_ARGS;
-    };
-    match decode_config(data) {
-        Ok(config) => {
-            let config = config.normalized();
-            *flags_out = config.flags();
-            write_payload(Vec::new(), message_out, message_len);
-            cache.update_policy(config);
-            STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGS, || {
+        let Some(cache) = handle.as_ref() else {
+            return STATUS_BAD_ARGS;
+        };
+        if flags_out.is_null() || message_out.is_null() || message_len.is_null() {
+            return STATUS_BAD_ARGS;
         }
-        Err(error) => {
-            write_payload(message(error), message_out, message_len);
-            STATUS_REJECTED
+        let Some(data) = input(config, config_len) else {
+            write_payload(
+                message("config pointer is null".to_string()),
+                message_out,
+                message_len,
+            );
+            return STATUS_BAD_ARGS;
+        };
+        match decode_config(data) {
+            Ok(config) => {
+                let config = config.normalized();
+                *flags_out = config.flags();
+                write_payload(Vec::new(), message_out, message_len);
+                cache.update_policy(config);
+                STATUS_OK
+            }
+            Err(error) => {
+                write_payload(message(error), message_out, message_len);
+                STATUS_REJECTED
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_cache_clear(handle: *mut Cache) {
-    if let Some(cache) = handle.as_ref() {
-        cache.clear();
-    }
+    diting_ffi_core::guard((), || {
+        if let Some(cache) = handle.as_ref() {
+            cache.clear();
+        }
+    })
 }
 
 #[no_mangle]
@@ -159,26 +171,28 @@ pub unsafe extern "C" fn diting_dns_cache_get(
     payload_out: *mut *mut u8,
     payload_len: *mut usize,
 ) -> u32 {
-    let Some(cache) = handle.as_ref() else {
-        return GET_BAD_ARGS;
-    };
-    if payload_out.is_null() || payload_len.is_null() {
-        return GET_BAD_ARGS;
-    }
-    let Some(data) = input(query, query_len) else {
-        return GET_BAD_ARGS;
-    };
-    match cache.get(data, count != 0) {
-        Some(hit) => {
-            let status = if hit.stale { GET_STALE } else { GET_FRESH };
-            write_payload(encode_hit(&hit), payload_out, payload_len);
-            status
+    diting_ffi_core::guard(GET_BAD_ARGS, || {
+        let Some(cache) = handle.as_ref() else {
+            return GET_BAD_ARGS;
+        };
+        if payload_out.is_null() || payload_len.is_null() {
+            return GET_BAD_ARGS;
         }
-        None => {
-            write_payload(Vec::new(), payload_out, payload_len);
-            GET_MISS
+        let Some(data) = input(query, query_len) else {
+            return GET_BAD_ARGS;
+        };
+        match cache.get(data, count != 0) {
+            Some(hit) => {
+                let status = if hit.stale { GET_STALE } else { GET_FRESH };
+                write_payload(encode_hit(&hit), payload_out, payload_len);
+                status
+            }
+            None => {
+                write_payload(Vec::new(), payload_out, payload_len);
+                GET_MISS
+            }
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -189,14 +203,17 @@ pub unsafe extern "C" fn diting_dns_cache_put(
     response: *const u8,
     response_len: usize,
 ) -> u8 {
-    let Some(cache) = handle.as_ref() else {
-        return 0;
-    };
-    let (Some(query), Some(response)) = (input(query, query_len), input(response, response_len))
-    else {
-        return 0;
-    };
-    u8::from(cache.put(query, response))
+    diting_ffi_core::guard(0, || {
+        let Some(cache) = handle.as_ref() else {
+            return 0;
+        };
+        let (Some(query), Some(response)) =
+            (input(query, query_len), input(response, response_len))
+        else {
+            return 0;
+        };
+        u8::from(cache.put(query, response))
+    })
 }
 
 #[no_mangle]
@@ -205,13 +222,15 @@ pub unsafe extern "C" fn diting_dns_cache_refresh_begin(
     query: *const u8,
     query_len: usize,
 ) -> u8 {
-    let Some(cache) = handle.as_ref() else {
-        return 0;
-    };
-    match input(query, query_len) {
-        Some(data) => u8::from(cache.refresh_begin(data)),
-        None => 0,
-    }
+    diting_ffi_core::guard(0, || {
+        let Some(cache) = handle.as_ref() else {
+            return 0;
+        };
+        match input(query, query_len) {
+            Some(data) => u8::from(cache.refresh_begin(data)),
+            None => 0,
+        }
+    })
 }
 
 #[no_mangle]
@@ -220,12 +239,14 @@ pub unsafe extern "C" fn diting_dns_cache_refresh_done(
     query: *const u8,
     query_len: usize,
 ) {
-    let Some(cache) = handle.as_ref() else {
-        return;
-    };
-    if let Some(data) = input(query, query_len) {
-        cache.refresh_done(data);
-    }
+    diting_ffi_core::guard((), || {
+        let Some(cache) = handle.as_ref() else {
+            return;
+        };
+        if let Some(data) = input(query, query_len) {
+            cache.refresh_done(data);
+        }
+    })
 }
 
 #[no_mangle]
@@ -234,24 +255,26 @@ pub unsafe extern "C" fn diting_dns_cache_stats(
     payload_out: *mut *mut u8,
     payload_len: *mut usize,
 ) {
-    if payload_out.is_null() || payload_len.is_null() {
-        return;
-    }
-    let empty = crate::cache::Stats {
-        enabled: false,
-        total_hits: 0,
-        total_misses: 0,
-        stale_hits: 0,
-        negative_hits: 0,
-        evictions: 0,
-        entry_count: 0,
-        max_entries: 0,
-    };
-    let stats = match handle.as_ref() {
-        Some(cache) => cache.stats(),
-        None => empty,
-    };
-    write_payload(encode_stats(&stats), payload_out, payload_len);
+    diting_ffi_core::guard((), || {
+        if payload_out.is_null() || payload_len.is_null() {
+            return;
+        }
+        let empty = crate::cache::Stats {
+            enabled: false,
+            total_hits: 0,
+            total_misses: 0,
+            stale_hits: 0,
+            negative_hits: 0,
+            evictions: 0,
+            entry_count: 0,
+            max_entries: 0,
+        };
+        let stats = match handle.as_ref() {
+            Some(cache) => cache.stats(),
+            None => empty,
+        };
+        write_payload(encode_stats(&stats), payload_out, payload_len);
+    })
 }
 
 #[no_mangle]
@@ -261,19 +284,23 @@ pub unsafe extern "C" fn diting_dns_cache_snapshot(
     payload_out: *mut *mut u8,
     payload_len: *mut usize,
 ) {
-    if payload_out.is_null() || payload_len.is_null() {
-        return;
-    }
-    let entries = match handle.as_ref() {
-        Some(cache) => cache.snapshot(limit),
-        None => Vec::new(),
-    };
-    write_payload(encode_snapshot(&entries), payload_out, payload_len);
+    diting_ffi_core::guard((), || {
+        if payload_out.is_null() || payload_len.is_null() {
+            return;
+        }
+        let entries = match handle.as_ref() {
+            Some(cache) => cache.snapshot(limit),
+            None => Vec::new(),
+        };
+        write_payload(encode_snapshot(&entries), payload_out, payload_len);
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_dns_cache_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 fn message(text: String) -> Vec<u8> {
@@ -307,7 +334,7 @@ pub(crate) fn encode_test_config(config: &crate::policy::Config, mode: &str) -> 
     ] {
         out.extend_from_slice(&value.to_le_bytes());
     }
-    out.extend_from_slice(&(mode.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(u32::try_from(mode.len()).unwrap_or(u32::MAX)).to_le_bytes());
     out.extend_from_slice(mode.as_bytes());
     out
 }

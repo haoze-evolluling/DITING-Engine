@@ -34,19 +34,23 @@ const TEXT_TOO_SMALL: isize = -3;
 
 #[no_mangle]
 pub extern "C" fn diting_telemetry_abi_version() -> u32 {
-    ABI_VERSION
+    diting_ffi_core::guard(ABI_VERSION, || ABI_VERSION)
 }
 
 #[no_mangle]
 pub extern "C" fn diting_telemetry_log_new() -> *mut LogAggregator {
-    Box::into_raw(Box::new(LogAggregator::new()))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(LogAggregator::new()))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_log_free(handle: *mut LogAggregator) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
@@ -55,20 +59,22 @@ pub unsafe extern "C" fn diting_telemetry_log_push(
     payload: *const u8,
     payload_len: usize,
 ) -> i32 {
-    let Some(aggregator) = handle.as_ref() else {
-        return PUSH_NULL_HANDLE;
-    };
-    if payload.is_null() {
-        return PUSH_BAD_PAYLOAD;
-    }
-    let Some(item) = decode_log_push(slice::from_raw_parts(payload, payload_len)) else {
-        return PUSH_BAD_PAYLOAD;
-    };
-    match aggregator.push(item) {
-        PushOutcome::Dropped => PUSH_DROPPED,
-        PushOutcome::Buffered => PUSH_BUFFERED,
-        PushOutcome::Full => PUSH_FULL,
-    }
+    diting_ffi_core::guard(PUSH_BAD_PAYLOAD, || {
+        let Some(aggregator) = handle.as_ref() else {
+            return PUSH_NULL_HANDLE;
+        };
+        if payload.is_null() {
+            return PUSH_BAD_PAYLOAD;
+        }
+        let Some(item) = decode_log_push(slice::from_raw_parts(payload, payload_len)) else {
+            return PUSH_BAD_PAYLOAD;
+        };
+        match aggregator.push(item) {
+            PushOutcome::Dropped => PUSH_DROPPED,
+            PushOutcome::Buffered => PUSH_BUFFERED,
+            PushOutcome::Full => PUSH_FULL,
+        }
+    })
 }
 
 #[no_mangle]
@@ -78,40 +84,48 @@ pub unsafe extern "C" fn diting_telemetry_log_drain(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if handle.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let (items, _) = (*handle).drain(max as usize);
-    emit(encode_log_batch(&items), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if handle.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let (items, _) = (*handle).drain(max as usize);
+        emit(encode_log_batch(&items), out, out_len)
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_log_pending(handle: *const LogAggregator) -> u32 {
-    handle
-        .as_ref()
-        .map_or(0, |aggregator| aggregator.pending() as u32)
+    diting_ffi_core::guard(0, || {
+        handle.as_ref().map_or(0, |aggregator| {
+            aggregator.pending().min(u32::MAX as usize) as u32
+        })
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_log_dropped(handle: *const LogAggregator) -> u64 {
-    handle.as_ref().map_or(0, LogAggregator::dropped)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, LogAggregator::dropped))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_log_dropped_conn(handle: *const LogAggregator) -> u64 {
-    handle.as_ref().map_or(0, LogAggregator::dropped_conn)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, LogAggregator::dropped_conn))
 }
 
 #[no_mangle]
 pub extern "C" fn diting_telemetry_traffic_new() -> *mut TrafficTracker {
-    Box::into_raw(Box::new(TrafficTracker::new()))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(TrafficTracker::new()))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_traffic_free(handle: *mut TrafficTracker) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
@@ -121,11 +135,13 @@ pub unsafe extern "C" fn diting_telemetry_traffic_record(
     tx: i64,
     rx: i64,
 ) -> u32 {
-    let Some(tracker) = handle.as_ref() else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    tracker.record(uid, tx, rx);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(tracker) = handle.as_ref() else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        tracker.record(uid, tx, rx);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
@@ -134,10 +150,12 @@ pub unsafe extern "C" fn diting_telemetry_traffic_tick(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if handle.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    emit(encode_traffic_tick(&(*handle).tick()), out, out_len)
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if handle.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        emit(encode_traffic_tick(&(*handle).tick()), out, out_len)
+    })
 }
 
 #[no_mangle]
@@ -145,25 +163,27 @@ pub unsafe extern "C" fn diting_telemetry_traffic_set_interval_ms(
     handle: *const TrafficTracker,
     interval_ms: i64,
 ) -> u32 {
-    let Some(tracker) = handle.as_ref() else {
-        return STATUS_BAD_ARGUMENT;
-    };
-    tracker.set_interval_ms(interval_ms);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        let Some(tracker) = handle.as_ref() else {
+            return STATUS_BAD_ARGUMENT;
+        };
+        tracker.set_interval_ms(interval_ms);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_traffic_interval_ms(
     handle: *const TrafficTracker,
 ) -> i64 {
-    handle.as_ref().map_or(0, TrafficTracker::interval_ms)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, TrafficTracker::interval_ms))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_traffic_unique_uids(
     handle: *const TrafficTracker,
 ) -> u32 {
-    handle.as_ref().map_or(0, TrafficTracker::unique_uids)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, TrafficTracker::unique_uids))
 }
 
 #[no_mangle]
@@ -173,29 +193,35 @@ pub unsafe extern "C" fn diting_telemetry_traffic_totals(
     out_tx: *mut u64,
     out_rx: *mut u64,
 ) -> u32 {
-    if handle.is_null() || out_tx.is_null() || out_rx.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    match (*handle).totals(uid) {
-        Some((tx, rx)) => {
-            *out_tx = tx;
-            *out_rx = rx;
-            STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if handle.is_null() || out_tx.is_null() || out_rx.is_null() {
+            return STATUS_BAD_ARGUMENT;
         }
-        None => 1,
-    }
+        match (*handle).totals(uid) {
+            Some((tx, rx)) => {
+                *out_tx = tx;
+                *out_rx = rx;
+                STATUS_OK
+            }
+            None => 1,
+        }
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn diting_telemetry_flow_new() -> *mut FlowUidCache {
-    Box::into_raw(Box::new(FlowUidCache::new()))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(FlowUidCache::new()))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_flow_free(handle: *mut FlowUidCache) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
@@ -205,23 +231,25 @@ pub unsafe extern "C" fn diting_telemetry_flow_lookup(
     payload_len: usize,
     out_uid: *mut i32,
 ) -> i32 {
-    let Some(cache) = handle.as_ref() else {
-        return LOOKUP_NULL_HANDLE;
-    };
-    if payload.is_null() || out_uid.is_null() {
-        return LOOKUP_BAD_PAYLOAD;
-    }
-    let Some((key, now_ns)) = decode_flow_lookup(slice::from_raw_parts(payload, payload_len))
-    else {
-        return LOOKUP_BAD_PAYLOAD;
-    };
-    match cache.lookup(&key, now_ns) {
-        Some(uid) => {
-            *out_uid = uid;
-            LOOKUP_HIT
+    diting_ffi_core::guard(LOOKUP_BAD_PAYLOAD, || {
+        let Some(cache) = handle.as_ref() else {
+            return LOOKUP_NULL_HANDLE;
+        };
+        if payload.is_null() || out_uid.is_null() {
+            return LOOKUP_BAD_PAYLOAD;
         }
-        None => LOOKUP_MISS,
-    }
+        let Some((key, now_ns)) = decode_flow_lookup(slice::from_raw_parts(payload, payload_len))
+        else {
+            return LOOKUP_BAD_PAYLOAD;
+        };
+        match cache.lookup(&key, now_ns) {
+            Some(uid) => {
+                *out_uid = uid;
+                LOOKUP_HIT
+            }
+            None => LOOKUP_MISS,
+        }
+    })
 }
 
 #[no_mangle]
@@ -230,35 +258,42 @@ pub unsafe extern "C" fn diting_telemetry_flow_store(
     payload: *const u8,
     payload_len: usize,
 ) -> u32 {
-    if handle.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    if payload.is_null() {
-        return STATUS_BAD_PAYLOAD;
-    }
-    let Some((key, now_ns, uid)) = decode_flow_store(slice::from_raw_parts(payload, payload_len))
-    else {
-        return STATUS_BAD_PAYLOAD;
-    };
-    (*handle).store(key, uid, now_ns);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if handle.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        if payload.is_null() {
+            return STATUS_BAD_PAYLOAD;
+        }
+        let Some((key, now_ns, uid)) =
+            decode_flow_store(slice::from_raw_parts(payload, payload_len))
+        else {
+            return STATUS_BAD_PAYLOAD;
+        };
+        (*handle).store(key, uid, now_ns);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_flow_len(handle: *const FlowUidCache) -> u32 {
-    handle.as_ref().map_or(0, FlowUidCache::len)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, FlowUidCache::len))
 }
 
 #[no_mangle]
 pub extern "C" fn diting_telemetry_package_new() -> *mut UidPackageCache {
-    Box::into_raw(Box::new(UidPackageCache::new()))
+    diting_ffi_core::guard(std::ptr::null_mut(), || {
+        Box::into_raw(Box::new(UidPackageCache::new()))
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_package_free(handle: *mut UidPackageCache) {
-    if !handle.is_null() {
-        drop(Box::from_raw(handle));
-    }
+    diting_ffi_core::guard((), || {
+        if !handle.is_null() {
+            drop(Box::from_raw(handle));
+        }
+    })
 }
 
 #[no_mangle]
@@ -269,22 +304,27 @@ pub unsafe extern "C" fn diting_telemetry_package_lookup(
     out: *mut u8,
     out_cap: usize,
 ) -> isize {
-    let Some(cache) = handle.as_ref() else {
-        return TEXT_MISS;
-    };
-    if out.is_null() {
-        return TEXT_BAD_ARGUMENT;
-    }
-    match cache.lookup(uid, now_ns) {
-        None => TEXT_MISS,
-        Some(name) => {
-            if out_cap < name.len() {
-                return TEXT_TOO_SMALL;
-            }
-            std::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
-            name.len() as isize
+    diting_ffi_core::guard(TEXT_BAD_ARGUMENT, || {
+        let Some(cache) = handle.as_ref() else {
+            return TEXT_MISS;
+        };
+        if out.is_null() {
+            return TEXT_BAD_ARGUMENT;
         }
-    }
+        match cache.lookup(uid, now_ns) {
+            None => TEXT_MISS,
+            Some(name) => {
+                let Ok(length) = isize::try_from(name.len()) else {
+                    return TEXT_TOO_SMALL;
+                };
+                if out_cap < name.len() {
+                    return TEXT_TOO_SMALL;
+                }
+                std::ptr::copy_nonoverlapping(name.as_ptr(), out, name.len());
+                length
+            }
+        }
+    })
 }
 
 #[no_mangle]
@@ -295,30 +335,34 @@ pub unsafe extern "C" fn diting_telemetry_package_store(
     name_len: usize,
     now_ns: i64,
 ) -> u32 {
-    if handle.is_null() {
-        return STATUS_BAD_ARGUMENT;
-    }
-    if name.is_null() && name_len != 0 {
-        return STATUS_BAD_ARGUMENT;
-    }
-    let bytes = if name_len == 0 {
-        &[][..]
-    } else {
-        slice::from_raw_parts(name, name_len)
-    };
-    let name = String::from_utf8_lossy(bytes);
-    (*handle).store(uid, &name, now_ns);
-    STATUS_OK
+    diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
+        if handle.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        if name.is_null() && name_len != 0 {
+            return STATUS_BAD_ARGUMENT;
+        }
+        let bytes = if name_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(name, name_len)
+        };
+        let name = String::from_utf8_lossy(bytes);
+        (*handle).store(uid, &name, now_ns);
+        STATUS_OK
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_package_len(handle: *const UidPackageCache) -> u32 {
-    handle.as_ref().map_or(0, UidPackageCache::len)
+    diting_ffi_core::guard(0, || handle.as_ref().map_or(0, UidPackageCache::len))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn diting_telemetry_free_bytes(pointer: *mut u8, length: usize) {
-    free_owned(pointer, length);
+    diting_ffi_core::guard((), || {
+        free_owned(pointer, length);
+    })
 }
 
 #[cfg(test)]

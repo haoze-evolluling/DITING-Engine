@@ -195,3 +195,14 @@ fn session_calls_without_a_handle_are_rejected() {
         diting_resolver_free_bytes(std::ptr::null_mut(), 0);
     }
 }
+
+#[test]
+fn negative_rtt_and_elapsed_are_rejected() {
+    let handle = diting_resolver_new();
+    unsafe {
+        assert_eq!(diting_resolver_record_success(handle, -1, 0), 0);
+        assert_eq!(diting_resolver_record_censored(handle, -1), 0);
+        assert_eq!(diting_resolver_sample_count(handle), 0);
+        diting_resolver_free(handle);
+    }
+}
