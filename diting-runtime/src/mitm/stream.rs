@@ -580,7 +580,7 @@ mod tests {
     async fn a_full_command_queue_aborts_the_write_and_releases_credit() {
         let events = Arc::new(Events::new(4));
         let mut pushed = 0usize;
-        while events.try_push_command(Event::CloseWrite(flow())) {
+        while events.try_push_command(Event::Write(flow(), Vec::new(), None)) {
             pushed += 1;
             assert!(pushed < 100_000, "the command queue must stay bounded");
         }

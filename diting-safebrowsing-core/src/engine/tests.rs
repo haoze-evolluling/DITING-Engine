@@ -130,16 +130,30 @@ fn configure_rebuilds_both_caches_when_the_ttl_changes() {
 }
 
 #[test]
-fn a_zero_sized_configuration_rebuilds_every_time() {
-    let engine = Engine::new(0, 60_000);
+fn non_positive_configuration_is_compared_after_normalization() {
+    let engine = Engine::new(0, 0);
     let plan = engine
         .plan(SERVICE_SAFE_BROWSING, "host.com", NOW_MS)
         .expect("valid host");
     engine.apply(SERVICE_SAFE_BROWSING, &plan.need_query, &[], NOW_MS);
     assert_eq!(engine.cache_entries(SERVICE_SAFE_BROWSING), Some(1));
 
-    engine.configure(0, 60_000);
+    engine.configure(0, 0);
+    assert_eq!(
+        engine.cache_entries(SERVICE_SAFE_BROWSING),
+        Some(1),
+        "re-sending the normalized defaults keeps the caches"
+    );
+    engine.configure(-5, -10);
+    assert_eq!(
+        engine.cache_entries(SERVICE_SAFE_BROWSING),
+        Some(1),
+        "negative values normalize to the same defaults"
+    );
+
+    engine.configure(16, 60_000);
     assert_eq!(engine.cache_entries(SERVICE_SAFE_BROWSING), Some(0));
+    assert_eq!(engine.cache_entries(SERVICE_PARENTAL_CONTROL), Some(0));
 }
 
 #[test]

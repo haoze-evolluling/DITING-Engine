@@ -75,6 +75,27 @@ fn host_and_path_are_folded() {
 }
 
 #[test]
+fn leading_wildcards_match_subdomains_keywords_and_prefixes() {
+    let rules = rule_set(&[
+        ("block", "*.ads.example/a*b.js"),
+        ("block", "*pixel*"),
+        ("block", "*domain.example/path"),
+    ]);
+    let subdomain = decide(&rules, "https", "x.ads.example", "/a/b.js");
+    assert!(subdomain.matched && subdomain.blocked);
+    assert_eq!(subdomain.pattern, "*.ads.example/a*b.js");
+    assert!(!decide(&rules, "https", "ads.example", "/a/b.js").matched);
+
+    let keyword = decide(&rules, "https", "any.example", "/pixel.gif");
+    assert!(keyword.matched && keyword.blocked);
+    assert_eq!(keyword.pattern, "*pixel*");
+
+    let prefix = decide(&rules, "https", "sub.domain.example", "/path/x");
+    assert!(prefix.matched && prefix.blocked);
+    assert_eq!(prefix.pattern, "*domain.example/path");
+}
+
+#[test]
 fn the_fallback_host_always_loses_its_port() {
     let decision = decide(&[], "https", "a.example:8443", "/x");
     assert_eq!(decision.domain_host, "a.example");

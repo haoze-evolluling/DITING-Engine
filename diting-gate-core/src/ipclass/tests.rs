@@ -51,6 +51,31 @@ fn ipv6_classes() {
 }
 
 #[test]
+fn ipv6_unique_local_and_cgnat_are_internal() {
+    let ula = [0xfc, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    assert!(is_private_ip(&ula));
+    assert!(is_loopback_or_internal(&ula));
+    let ula_fd = [0xfd, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    assert!(is_private_ip(&ula_fd));
+    assert!(is_loopback_or_internal(&ula_fd));
+
+    let global = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    assert!(!is_private_ip(&global));
+    assert!(!is_loopback_or_internal(&global));
+
+    assert!(is_loopback_or_internal(&v4(100, 64, 0, 1)));
+    assert!(is_loopback_or_internal(&v4(100, 127, 255, 255)));
+    assert!(!is_loopback_or_internal(&v4(100, 63, 255, 255)));
+    assert!(!is_loopback_or_internal(&v4(100, 128, 0, 1)));
+
+    let mut mapped = [0u8; 16];
+    mapped[10] = 0xff;
+    mapped[11] = 0xff;
+    mapped[12..].copy_from_slice(&v4(100, 64, 1, 1));
+    assert!(is_loopback_or_internal(&mapped));
+}
+
+#[test]
 fn tls_client_ports() {
     for port in [443, 465, 993, 8443] {
         assert!(is_tls_client_port(port));

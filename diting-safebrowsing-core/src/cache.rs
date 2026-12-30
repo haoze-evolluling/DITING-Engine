@@ -27,7 +27,7 @@ pub struct HashCache {
 }
 
 impl HashCache {
-    pub fn new(size: i64, ttl_ms: i64) -> Self {
+    pub(crate) fn normalized_config(size: i64, ttl_ms: i64) -> (usize, i64) {
         let size = if size <= 0 {
             DEFAULT_CACHE_SIZE
         } else {
@@ -38,6 +38,11 @@ impl HashCache {
         } else {
             ttl_ms
         };
+        (size, ttl_ms)
+    }
+
+    pub fn new(size: i64, ttl_ms: i64) -> Self {
+        let (size, ttl_ms) = Self::normalized_config(size, ttl_ms);
         Self {
             size,
             ttl_ms,
@@ -59,24 +64,25 @@ impl HashCache {
         let mut found = true;
         let mut blocked = false;
         let mut need_query = Vec::new();
-        let mut seen: Vec<HashPrefix> = Vec::with_capacity(hashes.len());
+        let mut requested: Vec<HashPrefix> = Vec::with_capacity(hashes.len());
 
         for hash in hashes {
             let prefix = hash_prefix(hash);
-            if seen.contains(&prefix) {
-                continue;
-            }
-            seen.push(prefix);
-
             let Some(entry) = self.entries.get(&prefix) else {
                 found = false;
-                need_query.push(*hash);
+                if !requested.contains(&prefix) {
+                    requested.push(prefix);
+                    need_query.push(*hash);
+                }
                 continue;
             };
             if now_ms > entry.expires_ms {
                 self.remove(prefix);
                 found = false;
-                need_query.push(*hash);
+                if !requested.contains(&prefix) {
+                    requested.push(prefix);
+                    need_query.push(*hash);
+                }
                 continue;
             }
             self.touch(prefix);

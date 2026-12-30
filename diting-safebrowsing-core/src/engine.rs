@@ -39,8 +39,8 @@ impl Engine {
 
     pub fn configure(&self, cache_size: i64, cache_ttl_ms: i64) {
         let mut state = self.lock();
-        let rebuild = state.safe_browsing.size as i64 != cache_size
-            || state.safe_browsing.ttl_ms != cache_ttl_ms;
+        let (size, ttl_ms) = HashCache::normalized_config(cache_size, cache_ttl_ms);
+        let rebuild = state.safe_browsing.size != size || state.safe_browsing.ttl_ms != ttl_ms;
         if rebuild {
             state.safe_browsing = HashCache::new(cache_size, cache_ttl_ms);
             state.parental_control = HashCache::new(cache_size, cache_ttl_ms);

@@ -65,12 +65,17 @@ pub unsafe extern "C" fn diting_sb_plan(
     out_ptr: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if !out_ptr.is_null() {
-        *out_ptr = std::ptr::null_mut();
+    if out_ptr.is_null() || out_len.is_null() {
+        if !out_ptr.is_null() {
+            *out_ptr = std::ptr::null_mut();
+        }
+        if !out_len.is_null() {
+            *out_len = 0;
+        }
+        return PLAN_SKIP;
     }
-    if !out_len.is_null() {
-        *out_len = 0;
-    }
+    *out_ptr = std::ptr::null_mut();
+    *out_len = 0;
     let Some(engine) = handle.as_ref() else {
         return PLAN_SKIP;
     };
@@ -89,12 +94,8 @@ pub unsafe extern "C" fn diting_sb_plan(
     };
     let length = payload.len();
     let boxed = payload.into_boxed_slice();
-    if !out_ptr.is_null() {
-        *out_ptr = Box::into_raw(boxed) as *mut u8;
-    }
-    if !out_len.is_null() {
-        *out_len = length;
-    }
+    *out_ptr = Box::into_raw(boxed) as *mut u8;
+    *out_len = length;
     PLAN_OK
 }
 

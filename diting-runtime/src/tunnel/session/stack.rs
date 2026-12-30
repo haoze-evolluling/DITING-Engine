@@ -133,6 +133,9 @@ pub(super) fn spawn_stack(
                     .ingress_dropped
                     .store(events.dropped(), Ordering::Relaxed);
                 counters
+                    .datagram_dropped
+                    .store(events.datagram_dropped(), Ordering::Relaxed);
+                counters
                     .egress_dropped
                     .store(egress.dropped(), Ordering::Relaxed);
                 counters

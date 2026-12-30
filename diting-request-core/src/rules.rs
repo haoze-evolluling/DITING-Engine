@@ -47,8 +47,7 @@ pub fn normalize(kind: &str, pattern: &str) -> Option<Rule> {
     } else if lowered.starts_with('/') {
         (MatchScope::Path, lowered)
     } else {
-        let stripped = lowered.strip_prefix('*').unwrap_or(&lowered);
-        (MatchScope::HostPath, stripped.to_string())
+        (MatchScope::HostPath, lowered)
     };
     if pattern.is_empty() {
         return None;
@@ -119,5 +118,31 @@ mod tests {
         assert!(!pattern_matches("ads.test/a*b.js", "ads.test/b.js/a"));
         assert!(pattern_matches("ads.test/*", "ads.test/anything"));
         assert!(pattern_matches("ads.test/", "ads.test/anything"));
+    }
+
+    #[test]
+    fn leading_wildcards_are_preserved_and_match() {
+        let wildcard = normalize("block", "*.ads.test/a*b.js").expect("wildcard");
+        assert_eq!(wildcard.scope, MatchScope::HostPath);
+        assert_eq!(wildcard.pattern, "*.ads.test/a*b.js");
+        assert!(wildcard.matches("https://x.ads.test/a/b.js", "x.ads.test/a/b.js", "/a/b.js"));
+        assert!(!wildcard.matches("https://ads.test/a/b.js", "ads.test/a/b.js", "/a/b.js"));
+
+        let keyword = normalize("block", "*pixel*").expect("keyword");
+        assert_eq!(keyword.pattern, "*pixel*");
+        assert!(keyword.matches(
+            "https://ads.test/pixel.gif",
+            "ads.test/pixel.gif",
+            "/pixel.gif"
+        ));
+
+        let leading = normalize("block", "*domain.test/path").expect("leading");
+        assert_eq!(leading.pattern, "*domain.test/path");
+        assert!(leading.matches(
+            "https://sub.domain.test/path/x",
+            "sub.domain.test/path/x",
+            "/path/x"
+        ));
+        assert!(leading.matches("https://domain.test/path", "domain.test/path", "/path"));
     }
 }

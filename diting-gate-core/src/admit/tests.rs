@@ -140,6 +140,19 @@ fn mitm_tcp_order() {
 }
 
 #[test]
+fn mitm_tcp_relays_unique_local_and_cgnat_addresses() {
+    let ula = [0xfc, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    let mut flow = input(443, &ula);
+    flow.mitm_uid_allowed = true;
+    assert_eq!(admit(MODE_MITM_TCP, &flow).action, ACTION_RELAY);
+
+    let cgnat = [100, 64, 0, 1];
+    let mut flow = input(443, &cgnat);
+    flow.mitm_uid_allowed = true;
+    assert_eq!(admit(MODE_MITM_TCP, &flow).action, ACTION_RELAY);
+}
+
+#[test]
 fn decision_packs_and_unpacks_the_log_bit() {
     let decision = Decision::new(ACTION_RELAY, true);
     assert_eq!(Decision::from_u32(decision.to_u32()), decision);

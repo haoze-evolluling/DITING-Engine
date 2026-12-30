@@ -11,6 +11,7 @@ use crate::tunnel::ring::BoundedRing;
 
 const COMMAND_HIGH_WATER: usize = 16 * 1024;
 const COMMAND_OVERFLOW_LIMIT: usize = 4 * 1024;
+const CONTROL_OVERFLOW_LIMIT: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FlowKey {
@@ -42,13 +43,109 @@ pub enum Event {
     },
 }
 
+impl Event {
+    fn is_control(&self) -> bool {
+        matches!(
+            self,
+            Event::CloseWrite(_) | Event::Abort(_) | Event::AbortAll | Event::UdpExpire { .. }
+        )
+    }
+}
+
+enum ControlPush {
+    Pushed,
+    Coalesced,
+    Full(Event),
+}
+
+#[derive(Default)]
+struct Overflow {
+    events: VecDeque<Event>,
+    data_len: usize,
+    control_len: usize,
+}
+
+impl Overflow {
+    fn push_data(&mut self, event: Event) {
+        self.events.push_back(event);
+        self.data_len += 1;
+    }
+
+    fn push_control(&mut self, event: Event) -> ControlPush {
+        if matches!(&event, Event::AbortAll)
+            && self
+                .events
+                .iter()
+                .any(|existing| matches!(existing, Event::AbortAll))
+        {
+            return ControlPush::Coalesced;
+        }
+        if let Event::CloseWrite(flow) = &event {
+            if self
+                .events
+                .iter()
+                .any(|existing| matches!(existing, Event::CloseWrite(queued) if queued == flow))
+            {
+                return ControlPush::Coalesced;
+            }
+        }
+        if let Event::Abort(flow) = &event {
+            if self
+                .events
+                .iter()
+                .any(|existing| matches!(existing, Event::Abort(queued) if queued == flow))
+            {
+                return ControlPush::Coalesced;
+            }
+        }
+        if let Event::UdpExpire { key, generation } = &event {
+            let generation = *generation;
+            let mut found = false;
+            for existing in self.events.iter_mut() {
+                if let Event::UdpExpire {
+                    key: queued_key,
+                    generation: queued_generation,
+                } = existing
+                {
+                    if queued_key == key {
+                        found = true;
+                        if generation > *queued_generation {
+                            *queued_generation = generation;
+                        }
+                    }
+                }
+            }
+            if found {
+                return ControlPush::Coalesced;
+            }
+        }
+        if self.control_len >= CONTROL_OVERFLOW_LIMIT {
+            return ControlPush::Full(event);
+        }
+        self.events.push_back(event);
+        self.control_len += 1;
+        ControlPush::Pushed
+    }
+
+    fn pop_front(&mut self) -> Option<Event> {
+        let event = self.events.pop_front()?;
+        if event.is_control() {
+            self.control_len -= 1;
+        } else {
+            self.data_len -= 1;
+        }
+        Some(event)
+    }
+}
+
 pub struct Events {
     packets: BoundedRing<Vec<u8>>,
     commands: BoundedRing<Event>,
-    overflow: Mutex<VecDeque<Event>>,
+    overflow: Mutex<Overflow>,
     overflow_len: AtomicUsize,
     prefer_packet: AtomicBool,
     dropped: AtomicU64,
+    datagram_dropped: AtomicU64,
     command_dropped: AtomicU64,
     command_aborts: AtomicU64,
     closed: AtomicBool,
@@ -62,10 +159,11 @@ impl Events {
         Self {
             packets: BoundedRing::new(capacity),
             commands: BoundedRing::new(COMMAND_HIGH_WATER),
-            overflow: Mutex::new(VecDeque::new()),
+            overflow: Mutex::new(Overflow::default()),
             overflow_len: AtomicUsize::new(0),
             prefer_packet: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
+            datagram_dropped: AtomicU64::new(0),
             command_dropped: AtomicU64::new(0),
             command_aborts: AtomicU64::new(0),
             closed: AtomicBool::new(false),
@@ -91,6 +189,8 @@ impl Events {
     }
 
     /// Enqueues a command unless the bounded overflow buffer is exhausted.
+    /// Control events use a separate overflow budget and are coalesced, so
+    /// half-close/abort/expiry notifications are not lost under data pressure.
     /// Returns `false` when the event was rejected so callers holding credit
     /// can fail their flow instead of silently dropping bytes.
     pub fn try_push_command(&self, event: Event) -> bool {
@@ -98,11 +198,13 @@ impl Events {
             return false;
         }
         if matches!(event, Event::Datagram { .. }) && self.len() >= COMMAND_HIGH_WATER {
+            self.datagram_dropped.fetch_add(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
         if let Err(event) = self.commands.try_push(event) {
             if matches!(event, Event::Datagram { .. }) {
+                self.datagram_dropped.fetch_add(1, Ordering::Relaxed);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
@@ -110,13 +212,28 @@ impl Events {
                 .overflow
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            if overflow.len() >= COMMAND_OVERFLOW_LIMIT {
+            let pushed = if event.is_control() {
+                match overflow.push_control(event) {
+                    ControlPush::Pushed => true,
+                    ControlPush::Coalesced => false,
+                    ControlPush::Full(event) => {
+                        drop(overflow);
+                        self.reject_overflow_event(event);
+                        return false;
+                    }
+                }
+            } else if overflow.data_len >= COMMAND_OVERFLOW_LIMIT {
                 drop(overflow);
                 self.reject_overflow_event(event);
                 return false;
+            } else {
+                overflow.push_data(event);
+                true
+            };
+            drop(overflow);
+            if pushed {
+                self.overflow_len.fetch_add(1, Ordering::Release);
             }
-            overflow.push_back(event);
-            self.overflow_len.fetch_add(1, Ordering::Release);
         }
         self.wake();
         true
@@ -133,6 +250,7 @@ impl Events {
                 self.command_aborts.fetch_add(1, Ordering::Relaxed);
             }
             Event::Datagram { .. } => {
+                self.datagram_dropped.fetch_add(1, Ordering::Relaxed);
                 self.dropped.fetch_add(1, Ordering::Relaxed);
             }
             Event::Packet(_) | Event::AbortAll | Event::UdpExpire { .. } => {}
@@ -185,6 +303,10 @@ impl Events {
 
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn datagram_dropped(&self) -> u64 {
+        self.datagram_dropped.load(Ordering::Relaxed)
     }
 
     pub fn command_dropped(&self) -> u64 {
@@ -418,7 +540,7 @@ mod tests {
         );
         let total = COMMAND_HIGH_WATER + COMMAND_OVERFLOW_LIMIT;
         for _ in 0..total {
-            assert!(events.try_push_command(Event::CloseWrite(key)));
+            assert!(events.try_push_command(Event::Write(key, Vec::new(), None)));
         }
         assert_eq!(events.len(), total);
         let credit = Arc::new(Semaphore::new(1));
@@ -427,8 +549,130 @@ mod tests {
         assert_eq!(events.command_dropped(), 1);
         assert_eq!(events.command_aborts(), 1);
         assert!(credit.is_closed(), "the rejected writer is released");
-        assert!(!events.try_push_command(Event::Abort(key)));
+        assert!(events.try_push_command(Event::Abort(key)));
+        assert_eq!(events.len(), total + 1);
+        assert!(!events.try_push_command(Event::Write(key, vec![3], None)));
         assert_eq!(events.command_dropped(), 2);
+    }
+
+    #[test]
+    fn control_events_survive_a_full_data_overflow() {
+        let events = Events::new(2);
+        let key = FlowKey::new(
+            TcpKey::new(
+                "10.0.0.1:53".parse().expect("local"),
+                "10.0.0.2:1234".parse().expect("remote"),
+            ),
+            1,
+        );
+        let total = COMMAND_HIGH_WATER + COMMAND_OVERFLOW_LIMIT;
+        for _ in 0..total {
+            assert!(events.try_push_command(Event::Write(key, Vec::new(), None)));
+        }
+        assert!(!events.try_push_command(Event::Write(key, Vec::new(), None)));
+        assert_eq!(events.command_dropped(), 1);
+
+        assert!(events.try_push_command(Event::CloseWrite(key)));
+        assert!(events.try_push_command(Event::Abort(key)));
+        assert!(events.try_push_command(Event::AbortAll));
+        assert!(events.try_push_command(Event::UdpExpire {
+            key: key.key,
+            generation: 9,
+        }));
+        assert_eq!(events.command_dropped(), 1, "control events are accepted");
+
+        for _ in 0..total {
+            assert!(matches!(
+                events.pop(Duration::ZERO),
+                Some(Event::Write(_, _, None))
+            ));
+        }
+        assert!(matches!(
+            events.pop(Duration::ZERO),
+            Some(Event::CloseWrite(queued)) if queued == key
+        ));
+        assert!(matches!(
+            events.pop(Duration::ZERO),
+            Some(Event::Abort(queued)) if queued == key
+        ));
+        assert!(matches!(events.pop(Duration::ZERO), Some(Event::AbortAll)));
+        assert!(matches!(
+            events.pop(Duration::ZERO),
+            Some(Event::UdpExpire { generation: 9, .. })
+        ));
+        assert!(events.pop(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn overflow_control_events_are_coalesced() {
+        let events = Events::new(2);
+        let key = FlowKey::new(
+            TcpKey::new(
+                "10.0.0.1:53".parse().expect("local"),
+                "10.0.0.2:1234".parse().expect("remote"),
+            ),
+            1,
+        );
+        let other = FlowKey::new(key.key, 2);
+        for _ in 0..COMMAND_HIGH_WATER {
+            assert!(events.try_push_command(Event::Write(key, Vec::new(), None)));
+        }
+        assert!(events.try_push_command(Event::CloseWrite(key)));
+        assert!(events.try_push_command(Event::CloseWrite(key)));
+        assert!(events.try_push_command(Event::CloseWrite(other)));
+        assert!(events.try_push_command(Event::Abort(key)));
+        assert!(events.try_push_command(Event::Abort(key)));
+        assert!(events.try_push_command(Event::AbortAll));
+        assert!(events.try_push_command(Event::AbortAll));
+        assert!(events.try_push_command(Event::UdpExpire {
+            key: key.key,
+            generation: 3,
+        }));
+        assert!(events.try_push_command(Event::UdpExpire {
+            key: key.key,
+            generation: 5,
+        }));
+        assert_eq!(events.len(), COMMAND_HIGH_WATER + 5);
+
+        for _ in 0..COMMAND_HIGH_WATER {
+            assert!(matches!(
+                events.pop(Duration::ZERO),
+                Some(Event::Write(_, _, None))
+            ));
+        }
+        let mut tail = Vec::new();
+        while let Some(event) = events.pop(Duration::ZERO) {
+            tail.push(event);
+        }
+        assert_eq!(tail.len(), 5);
+        assert!(matches!(tail[0], Event::CloseWrite(queued) if queued == key));
+        assert!(matches!(tail[1], Event::CloseWrite(queued) if queued == other));
+        assert!(matches!(tail[2], Event::Abort(queued) if queued == key));
+        assert!(matches!(tail[3], Event::AbortAll));
+        assert!(matches!(tail[4], Event::UdpExpire { generation: 5, .. }));
+    }
+
+    #[test]
+    fn datagram_drops_are_counted_separately() {
+        let events = Events::new(2);
+        let key = FlowKey::new(
+            TcpKey::new(
+                "10.0.0.1:53".parse().expect("local"),
+                "10.0.0.2:1234".parse().expect("remote"),
+            ),
+            1,
+        );
+        for _ in 0..COMMAND_HIGH_WATER {
+            assert!(events.try_push_command(Event::Write(key, Vec::new(), None)));
+        }
+        let datagram = Event::Datagram {
+            local: "10.0.0.1:53".parse().expect("local"),
+            peer: "10.0.0.2:1234".parse().expect("remote"),
+            payload: vec![1, 2, 3],
+        };
+        assert!(!events.try_push_command(datagram));
+        assert_eq!(events.datagram_dropped(), 1);
+        assert_eq!(events.dropped(), 1);
     }
 
     #[test]

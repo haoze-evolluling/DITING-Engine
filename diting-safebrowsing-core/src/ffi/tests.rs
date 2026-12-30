@@ -106,6 +106,45 @@ fn null_out_pointer_is_rejected() {
 }
 
 #[test]
+fn plan_requires_both_output_parameters() {
+    let handle = new_handle(16, 600_000);
+    let engine = unsafe { handle.as_ref() }.expect("handle");
+
+    let mut out_len = 123usize;
+    let status = unsafe {
+        diting_sb_plan(
+            engine as *const Engine,
+            SERVICE_SAFE_BROWSING.into(),
+            "host.com".as_ptr(),
+            "host.com".len(),
+            0,
+            std::ptr::null_mut(),
+            &mut out_len,
+        )
+    };
+    assert_eq!(status, PLAN_SKIP);
+    assert_eq!(out_len, 0);
+
+    let mut dummy = 0u8;
+    let mut out = &mut dummy as *mut u8;
+    let status = unsafe {
+        diting_sb_plan(
+            engine as *const Engine,
+            SERVICE_SAFE_BROWSING.into(),
+            "host.com".as_ptr(),
+            "host.com".len(),
+            0,
+            &mut out,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, PLAN_SKIP);
+    assert!(out.is_null());
+
+    unsafe { diting_sb_free(handle) };
+}
+
+#[test]
 fn null_handle_is_a_no_op() {
     let mut out = std::ptr::null_mut();
     let mut out_len = 0usize;

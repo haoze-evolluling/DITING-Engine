@@ -329,6 +329,16 @@ mod tests {
         ];
         assert_same(&rules, &cases);
         assert_same(&[], &cases);
+
+        let subdomain = decide(&rules, "https", "x.ads.test", "/a/b.js");
+        assert!(subdomain.matched && subdomain.blocked);
+        assert_eq!(subdomain.pattern, "*.ads.test/a*b.js");
+        let keyword = decide(&rules, "https", "any.test", "/pixel.gif");
+        assert!(keyword.matched && keyword.blocked);
+        assert_eq!(keyword.pattern, "*pixel*");
+        let index = RuleIndex::new(&rules);
+        assert_eq!(index.decide("https", "x.ads.test", "/a/b.js"), subdomain);
+        assert_eq!(index.decide("https", "any.test", "/pixel.gif"), keyword);
     }
 
     #[test]

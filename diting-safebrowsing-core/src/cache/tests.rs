@@ -32,6 +32,36 @@ fn duplicate_prefixes_are_asked_once() {
 }
 
 #[test]
+fn prefix_collisions_check_every_hash_in_the_cached_entry() {
+    let mut cache = HashCache::new(16, 1_000);
+    let first = hash_with_prefix([7, 7], 1);
+    let second = hash_with_prefix([7, 7], 2);
+    cache.store(&[first], &[second], 100);
+
+    let lookup = cache.lookup(&[first, second], 200);
+    assert!(lookup.found);
+    assert!(lookup.blocked, "the colliding listed hash must be detected");
+    assert!(lookup.need_query.is_empty());
+}
+
+#[test]
+fn a_colliding_hash_is_blocked_after_the_prefix_is_queried() {
+    let mut cache = HashCache::new(16, 1_000);
+    let first = hash_with_prefix([9, 9], 1);
+    let second = hash_with_prefix([9, 9], 2);
+
+    let lookup = cache.lookup(&[first, second], 0);
+    assert!(!lookup.found);
+    assert_eq!(lookup.need_query, vec![first]);
+    cache.store(&lookup.need_query, &[first, second], 0);
+
+    let cached = cache.lookup(&[first, second], 1);
+    assert!(cached.found);
+    assert!(cached.blocked);
+    assert!(cached.need_query.is_empty());
+}
+
+#[test]
 fn stored_hit_is_reported_as_blocked() {
     let mut cache = HashCache::new(16, 1_000);
     cache.store(&[hash(1)], &[hash(1)], 100);

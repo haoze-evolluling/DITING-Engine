@@ -10,7 +10,7 @@ pub fn is_link_local_unicast(bytes: &[u8]) -> bool {
 
 pub fn is_private_ip(bytes: &[u8]) -> bool {
     let Some(v4) = to4(bytes) else {
-        return false;
+        return bytes.len() == 16 && (bytes[0] & 0xfe) == 0xfc;
     };
     match v4[0] {
         10 => true,
@@ -20,11 +20,19 @@ pub fn is_private_ip(bytes: &[u8]) -> bool {
     }
 }
 
+fn is_cgnat(bytes: &[u8]) -> bool {
+    let Some(v4) = to4(bytes) else {
+        return false;
+    };
+    v4[0] == 100 && (64..=127).contains(&v4[1])
+}
+
 pub fn is_loopback_or_internal(bytes: &[u8]) -> bool {
     is_loopback(bytes)
         || is_unspecified(bytes)
         || is_link_local_unicast(bytes)
         || is_private_ip(bytes)
+        || is_cgnat(bytes)
 }
 
 pub fn is_tls_client_port(port: u16) -> bool {

@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Default)]
 pub struct TunnelCounters {
     pub ingress_dropped: AtomicU64,
+    pub datagram_dropped: AtomicU64,
     pub egress_dropped: AtomicU64,
     pub write_retries: AtomicU64,
     pub write_failures: AtomicU64,
@@ -41,6 +42,7 @@ impl TunnelCounters {
             "blockedFlows": TunnelCounters::get(&self.blocked_flows),
             "relayUnavailable": TunnelCounters::get(&self.relay_unavailable),
             "ingressDropped": TunnelCounters::get(&self.ingress_dropped),
+            "datagramDropped": TunnelCounters::get(&self.datagram_dropped),
             "egressDropped": TunnelCounters::get(&self.egress_dropped),
             "writeRetries": TunnelCounters::get(&self.write_retries),
             "writeFailures": TunnelCounters::get(&self.write_failures),
