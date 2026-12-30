@@ -131,3 +131,38 @@ fn rune_that_shrinks_when_lowered_keeps_the_index() {
     let out = inject_all("[LINK]", document);
     assert!(out.ends_with(b"<head>[LINK]<body>"));
 }
+
+#[test]
+fn scanned_counts_each_input_byte_once_when_carry_is_replayed() {
+    let mut injector = Injector::new(b"[LINK]".to_vec());
+    let mut buf = [0u8; 64];
+    let first = b"abc<head";
+    buf[..first.len()].copy_from_slice(first);
+    injector.process(&mut buf, first.len(), Upstream::NONE);
+    assert_eq!(injector.scanned(), first.len());
+
+    let second = b" data";
+    buf[..second.len()].copy_from_slice(second);
+    injector.process(&mut buf, second.len(), Upstream::NONE);
+    assert_eq!(
+        injector.scanned(),
+        first.len() + second.len(),
+        "replayed carry bytes must not be counted twice"
+    );
+}
+
+#[test]
+fn a_head_tag_split_across_chunks_is_injected_before_the_scan_limit() {
+    let mut document = vec![b'a'; 4091];
+    document.extend_from_slice(b"<head");
+    document.extend(std::iter::repeat_n(b'b', 8192));
+    document.push(b'>');
+    document.extend_from_slice(b"<body>tail</body>");
+    assert!(document.len() < SCAN_LIMIT);
+    let out = inject_all("[LINK]", &document);
+    let text = String::from_utf8(out).expect("utf-8");
+    assert!(
+        text.ends_with(">[LINK]<body>tail</body>"),
+        "the cross-chunk head tag must still receive the link"
+    );
+}

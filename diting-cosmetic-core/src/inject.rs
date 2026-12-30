@@ -142,7 +142,7 @@ impl Injector {
         data.extend_from_slice(&buf[..n]);
         self.carry.clear();
 
-        self.scanned += data.len();
+        self.scanned = self.scanned.saturating_add(n);
         if self.scanned > SCAN_LIMIT {
             self.injected = true;
             return self.deliver(buf, &data, upstream);

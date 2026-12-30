@@ -14,10 +14,11 @@ use crate::mitm::settings::{ALPN_H2, ALPN_HTTP1};
 use crate::mitm::stream::ClientStream;
 use crate::mitm::{now_ms, Mitm};
 use crate::netstack::{self, TcpKey};
-use crate::outbound::{Route, Target};
+use crate::outbound::Route;
 use crate::tunnel::dnsflow::Inbound;
 use crate::tunnel::gate::FlowContext;
 use crate::tunnel::queue::{Events, FlowKey};
+use crate::tunnel::relay::dial_target_for;
 use crate::tunnel::stats::TunnelCounters;
 use crate::tunnel::writeback::MAX_PENDING_WRITE;
 use diting_sniffer_core::Kind;
@@ -69,6 +70,14 @@ pub async fn handle_tcp_cancellable(
     let limits = settings.limits.clone();
     let enabled_alpn = Arc::clone(&settings.enabled_alpn);
     let cancel = Cancel::from_flow(cancel_rx).with_mitm(mitm.subscribe_close());
+    let peek = RelayPeek {
+        engine: &engine,
+        counters: &counters,
+        flow,
+        context: &context,
+        cancel: &cancel,
+        limits: &limits,
+    };
     let mut stream = ClientStream::new(
         Arc::clone(&engine),
         Arc::clone(&events),
@@ -111,11 +120,13 @@ pub async fn handle_tcp_cancellable(
         peeked
     };
     let sniffed = diting_sniffer_core::classify(&peeked);
+    let hostname = hostname_for(&sniffed.host, key);
+    let known_hostname = (!sniffed.host.is_empty()).then_some(hostname.as_str());
     let protocol = match sniffed.kind {
         Kind::Tls => Protocol::Https,
         Kind::Http => Protocol::Http,
         Kind::Unknown => {
-            relay_peeked(&engine, &counters, flow, &context, stream, &cancel, &limits).await;
+            peek.run(known_hostname, stream).await;
             return;
         }
     };
@@ -137,7 +148,7 @@ pub async fn handle_tcp_cancellable(
                 "passthrough",
                 rule,
             );
-            relay_peeked(&engine, &counters, flow, &context, stream, &cancel, &limits).await;
+            peek.run(known_hostname, stream).await;
             return;
         }
         protocols
@@ -145,9 +156,8 @@ pub async fn handle_tcp_cancellable(
         Vec::new()
     };
 
-    let hostname = hostname_for(&sniffed.host, key);
     if hostname.is_empty() {
-        relay_peeked(&engine, &counters, flow, &context, stream, &cancel, &limits).await;
+        peek.run(known_hostname, stream).await;
         return;
     }
 
@@ -194,7 +204,7 @@ pub async fn handle_tcp_cancellable(
             "passthrough",
             "passthrough",
         );
-        relay_peeked(&engine, &counters, flow, &context, stream, &cancel, &limits).await;
+        peek.run(known_hostname, stream).await;
         return;
     }
 
@@ -269,7 +279,7 @@ pub async fn handle_tcp_cancellable(
             "passthrough",
             "max_sessions",
         );
-        relay_peeked(&engine, &counters, flow, &context, stream, &cancel, &limits).await;
+        peek.run(known_hostname, stream).await;
         return;
     };
 
@@ -307,7 +317,7 @@ pub async fn handle_tcp_cancellable(
             );
             if protocol.is_https() {
                 drop(session_permit);
-                relay_peeked(&engine, &counters, flow, &context, stream, &cancel, &limits).await;
+                peek.run(known_hostname, stream).await;
             } else {
                 stream.abort();
             }
@@ -517,6 +527,14 @@ async fn intercept_tls(
     limits: &MitmLimits,
 ) {
     let key = flow.key;
+    let peek = RelayPeek {
+        engine: &engine,
+        counters: &counters,
+        flow,
+        context: &context,
+        cancel,
+        limits,
+    };
     let client_offers_h2 = client_alpn.iter().any(|protocol| protocol == ALPN_H2);
     let upstream_alpn = if client_offers_h2 {
         vec![ALPN_H2.to_vec(), ALPN_HTTP1.to_vec()]
@@ -566,7 +584,7 @@ async fn intercept_tls(
                 );
             }
             drop(session_permit);
-            relay_peeked(&engine, &counters, flow, &context, stream, cancel, limits).await;
+            peek.run(Some(&hostname), stream).await;
             return;
         }
         Err(_) => {
@@ -581,7 +599,7 @@ async fn intercept_tls(
                 "upstream_timeout",
             );
             drop(session_permit);
-            relay_peeked(&engine, &counters, flow, &context, stream, cancel, limits).await;
+            peek.run(Some(&hostname), stream).await;
             return;
         }
     };
@@ -604,7 +622,7 @@ async fn intercept_tls(
             reason,
         );
         drop(session_permit);
-        relay_peeked(&engine, &counters, flow, &context, stream, cancel, limits).await;
+        peek.run(Some(&hostname), stream).await;
         return;
     }
     let upstream_stream = facts.stream;
@@ -632,7 +650,7 @@ async fn intercept_tls(
             "certificate_issue",
         );
         drop(session_permit);
-        relay_peeked(&engine, &counters, flow, &context, stream, cancel, limits).await;
+        peek.run(Some(&hostname), stream).await;
         return;
     }
     let config = mitm
@@ -811,19 +829,7 @@ async fn dial_upstream(
     connect_timeout: std::time::Duration,
 ) -> Result<TcpStream, String> {
     let target = netstack::socket_addr(key.local);
-    let dial_target = if route == Route::Proxy {
-        hostname
-            .and_then(|host| Target::domain(host, target.port()))
-            .or_else(|| {
-                engine
-                    .domains()
-                    .lookup(target.ip())
-                    .and_then(|host| Target::domain(&host, target.port()))
-            })
-            .unwrap_or(Target::Ip(target))
-    } else {
-        Target::Ip(target)
-    };
+    let dial_target = dial_target_for(route, target, hostname);
     let outbound = engine.outbound();
     match tokio::time::timeout(connect_timeout, outbound.dial_tcp(route, dial_target)).await {
         Ok(Ok(stream)) => Ok(stream),
@@ -847,62 +853,73 @@ async fn dial_upstream(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn relay_peeked(
-    engine: &Arc<Engine>,
-    counters: &Arc<TunnelCounters>,
+#[derive(Clone, Copy)]
+struct RelayPeek<'a> {
+    engine: &'a Arc<Engine>,
+    counters: &'a Arc<TunnelCounters>,
     flow: FlowKey,
-    context: &FlowContext,
-    stream: ClientStream,
-    cancel: &Cancel,
-    limits: &MitmLimits,
-) {
-    let key = flow.key;
-    let abort_handle = stream.abort_handle();
-    let route = engine.outbound().route_for(context.uid);
-    let upstream = tokio::select! {
-        _ = wait_cancelled(cancel) => {
-            abort_handle.abort();
-            return;
-        }
-        upstream = dial_upstream(
+    context: &'a FlowContext,
+    cancel: &'a Cancel,
+    limits: &'a MitmLimits,
+}
+
+impl RelayPeek<'_> {
+    async fn run(self, hostname: Option<&str>, stream: ClientStream) {
+        let RelayPeek {
             engine,
             counters,
-            key,
-            context.uid,
-            route,
-            None,
-            limits.upstream_connect_timeout(),
-        ) => upstream,
-    };
-    let upstream = match upstream {
-        Ok(upstream) => upstream,
-        Err(_) => {
-            abort_handle.abort();
-            return;
-        }
-    };
-    let (mut upstream_read, mut upstream_write) = upstream.into_split();
-    let (mut client_read, mut client_write) = tokio::io::split(stream);
-    let upstream_leg = async {
-        let copied = tokio::io::copy(&mut client_read, &mut upstream_write).await;
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut upstream_write).await;
-        copied.is_ok()
-    };
-    let client_leg = async {
-        let copied = tokio::io::copy(&mut upstream_read, &mut client_write).await;
-        let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_write).await;
-        copied.is_ok()
-    };
-    let forwarded = tokio::select! {
-        _ = wait_cancelled(cancel) => {
-            abort_handle.abort();
-            return;
-        }
-        (forwarded, _) = async { tokio::join!(upstream_leg, client_leg) } => forwarded,
-    };
-    let _ = forwarded;
-    abort_handle.close_write();
+            flow,
+            context,
+            cancel,
+            limits,
+        } = self;
+        let key = flow.key;
+        let abort_handle = stream.abort_handle();
+        let route = engine.outbound().route_for(context.uid);
+        let upstream = tokio::select! {
+            _ = wait_cancelled(cancel) => {
+                abort_handle.abort();
+                return;
+            }
+            upstream = dial_upstream(
+                engine,
+                counters,
+                key,
+                context.uid,
+                route,
+                hostname,
+                limits.upstream_connect_timeout(),
+            ) => upstream,
+        };
+        let upstream = match upstream {
+            Ok(upstream) => upstream,
+            Err(_) => {
+                abort_handle.abort();
+                return;
+            }
+        };
+        let (mut upstream_read, mut upstream_write) = upstream.into_split();
+        let (mut client_read, mut client_write) = tokio::io::split(stream);
+        let upstream_leg = async {
+            let copied = tokio::io::copy(&mut client_read, &mut upstream_write).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut upstream_write).await;
+            copied.is_ok()
+        };
+        let client_leg = async {
+            let copied = tokio::io::copy(&mut upstream_read, &mut client_write).await;
+            let _ = tokio::io::AsyncWriteExt::shutdown(&mut client_write).await;
+            copied.is_ok()
+        };
+        let forwarded = tokio::select! {
+            _ = wait_cancelled(cancel) => {
+                abort_handle.abort();
+                return;
+            }
+            (forwarded, _) = async { tokio::join!(upstream_leg, client_leg) } => forwarded,
+        };
+        let _ = forwarded;
+        abort_handle.close_write();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -11,7 +11,7 @@ use http::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_ENCODING};
 use http::Response;
 use http_body_util::{BodyExt, StreamBody};
 use hyper::body::{Frame, Incoming};
-use tokio::io::{AsyncRead, BufReader, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use crate::mitm::http::{BoxError, ResponseBody};
@@ -107,18 +107,14 @@ pub async fn inject_html_limited(
             body,
             limits.max_raw_bytes,
         )))),
-        "deflate" => {
-            let mut buffered = BufReader::new(body_reader(body, limits.max_raw_bytes));
-            let head = match tokio::io::AsyncBufReadExt::fill_buf(&mut buffered).await {
-                Ok(head) => head.to_vec(),
-                Err(_) => Vec::new(),
-            };
-            if is_zlib_stream(&head) {
-                Box::new(ZlibDecoder::new(buffered))
-            } else {
-                Box::new(DeflateDecoder::new(buffered))
+        "deflate" => match deflate_reader(body_reader(body, limits.max_raw_bytes)).await {
+            Ok(reader) => reader,
+            Err(error) => {
+                return crate::mitm::local::bad_gateway(&format!(
+                    "response body read failed: {error}"
+                ))
             }
-        }
+        },
         _ => Box::new(body_reader(body, limits.max_raw_bytes)),
     };
 
@@ -214,6 +210,28 @@ pub fn is_zlib_stream(head: &[u8]) -> bool {
     let cmf = head[0];
     let flg = head[1];
     (cmf & 0x0f) == 8 && (cmf >> 4) <= 7 && (u16::from(cmf) * 256 + u16::from(flg)) % 31 == 0
+}
+
+async fn deflate_reader<R>(reader: R) -> io::Result<Box<dyn AsyncRead + Send + Unpin>>
+where
+    R: AsyncRead + Send + Unpin + 'static,
+{
+    let mut buffered = BufReader::new(reader);
+    let mut head = Vec::with_capacity(2);
+    while head.len() < 2 {
+        let mut byte = [0u8; 1];
+        if buffered.read(&mut byte).await? == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    let zlib = is_zlib_stream(&head);
+    let restored = BufReader::new(std::io::Cursor::new(head).chain(buffered));
+    if zlib {
+        Ok(Box::new(ZlibDecoder::new(restored)))
+    } else {
+        Ok(Box::new(DeflateDecoder::new(restored)))
+    }
 }
 
 pub struct InjectingReader<R> {
@@ -362,6 +380,61 @@ mod tests {
         assert!(!is_zlib_stream(&[0x78, 0x00]), "checksum must be valid");
         assert!(!is_zlib_stream(&[0x00, 0x01]), "CM must be 8");
         assert!(!is_zlib_stream(&[0x78]), "one byte cannot be sniffed");
+    }
+
+    async fn compressed(data: &[u8], zlib: bool) -> Vec<u8> {
+        let cursor = std::io::Cursor::new(data.to_vec());
+        let mut encoded = Vec::new();
+        if zlib {
+            async_compression::tokio::bufread::ZlibEncoder::new(cursor)
+                .read_to_end(&mut encoded)
+                .await
+                .expect("zlib encode");
+        } else {
+            async_compression::tokio::bufread::DeflateEncoder::new(cursor)
+                .read_to_end(&mut encoded)
+                .await
+                .expect("deflate encode");
+        }
+        encoded
+    }
+
+    #[tokio::test]
+    async fn deflate_sniffing_waits_for_two_bytes_across_fragments() {
+        let html = b"<html><head></head><body>ok</body></html>";
+        for zlib in [true, false] {
+            let encoded = compressed(html, zlib).await;
+            assert!(encoded.len() > 2);
+            let fragmented = Fragmented::new(vec![encoded[..1].to_vec(), encoded[1..].to_vec()], 1);
+            let mut reader = deflate_reader(fragmented).await.expect("sniff deflate");
+            let mut decoded = Vec::new();
+            reader.read_to_end(&mut decoded).await.expect("decode");
+            assert_eq!(decoded, html, "zlib={zlib}");
+        }
+    }
+
+    struct FailingReader;
+
+    impl AsyncRead for FailingReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionReset,
+                "prefix read failed",
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn deflate_prefix_read_errors_are_propagated() {
+        let error = match deflate_reader(FailingReader).await {
+            Ok(_) => panic!("a failing prefix read must not be swallowed"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
     }
 
     #[tokio::test]

@@ -141,7 +141,7 @@ impl FlowSession {
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.up_bytes + self.down_bytes
+        self.up_bytes.saturating_add(self.down_bytes)
     }
 }
 
@@ -162,6 +162,7 @@ pub struct Snapshot<'a> {
     pub next_seq: u64,
     pub total: usize,
     pub truncated: bool,
+    pub evicted: bool,
     pub sessions: Vec<&'a FlowSession>,
 }
 
@@ -171,6 +172,7 @@ pub struct OwnedSnapshot {
     pub next_seq: u64,
     pub total: usize,
     pub truncated: bool,
+    pub evicted: bool,
     pub sessions: Vec<FlowSession>,
 }
 
@@ -181,6 +183,16 @@ impl OwnedSnapshot {
         items: Vec<FlowSession>,
         limit: usize,
     ) -> Self {
+        Self::from_collected_with_gap(since_seq, next_seq, items, limit, false)
+    }
+
+    pub fn from_collected_with_gap(
+        since_seq: u64,
+        next_seq: u64,
+        items: Vec<FlowSession>,
+        limit: usize,
+        evicted: bool,
+    ) -> Self {
         let total = items.len();
         let cap = if limit == 0 { total } else { limit };
         let truncated = total > cap;
@@ -190,6 +202,7 @@ impl OwnedSnapshot {
             next_seq,
             total,
             truncated,
+            evicted,
             sessions: items,
         }
     }
@@ -200,6 +213,7 @@ impl OwnedSnapshot {
             self.next_seq,
             self.total,
             self.truncated,
+            self.evicted,
             self.sessions.iter(),
         )
     }
@@ -244,6 +258,7 @@ pub struct FlowTable {
     next_seq: u64,
     by_key: HashMap<FlowKey, FlowSession>,
     dropped: u64,
+    evicted_through: u64,
 }
 
 impl FlowTable {
@@ -258,6 +273,7 @@ impl FlowTable {
             next_seq: 0,
             by_key: HashMap::new(),
             dropped: 0,
+            evicted_through: 0,
         }
     }
 
@@ -320,28 +336,44 @@ impl FlowTable {
             .min_by_key(|session| session.last_seen_ms)
             .map(|session| session.key.clone());
         if let Some(key) = oldest {
-            if self.by_key.remove(&key).is_some() {
+            if let Some(session) = self.by_key.remove(&key) {
                 self.dropped = self.dropped.wrapping_add(1);
+                self.evicted_through = self.evicted_through.max(session.seq);
             }
         }
     }
 
     pub fn prune_idle(&mut self, now_ms: i64, idle_ms: i64) -> usize {
         let before = self.by_key.len();
+        let mut removed_through = self.evicted_through;
         self.by_key.retain(|_, session| {
-            session.status == FlowStatus::Active
-                && now_ms.saturating_sub(session.last_seen_ms) <= idle_ms
+            let keep = session.status == FlowStatus::Active
+                && now_ms.saturating_sub(session.last_seen_ms) <= idle_ms;
+            if !keep {
+                removed_through = removed_through.max(session.seq);
+            }
+            keep
         });
+        self.evicted_through = removed_through;
         before - self.by_key.len()
     }
 
+    /// Clears all tracked sessions while keeping `next_seq` monotonic so
+    /// stale cursors never skip future events. Pollers behind the current
+    /// sequence observe a gap until they catch up.
     pub fn reset(&mut self) {
         self.by_key.clear();
+        self.evicted_through = self.evicted_through.max(self.next_seq);
     }
 
-    pub fn collect_since(&self, since_seq: u64) -> (u64, Vec<FlowSession>) {
+    pub fn evicted_since(&self, since_seq: u64) -> bool {
+        since_seq < self.evicted_through
+    }
+
+    pub fn collect_since(&self, since_seq: u64) -> (u64, Vec<FlowSession>, bool) {
+        let evicted = self.evicted_since(since_seq);
         if self.next_seq <= since_seq {
-            return (self.next_seq, Vec::new());
+            return (self.next_seq, Vec::new(), evicted);
         }
         let items = self
             .by_key
@@ -349,10 +381,11 @@ impl FlowTable {
             .filter(|session| session.seq > since_seq)
             .cloned()
             .collect();
-        (self.next_seq, items)
+        (self.next_seq, items, evicted)
     }
 
     pub fn snapshot(&self, since_seq: u64, limit: usize) -> Snapshot<'_> {
+        let evicted = self.evicted_since(since_seq);
         let mut items: Vec<&FlowSession> = self
             .by_key
             .values()
@@ -368,6 +401,7 @@ impl FlowTable {
             next_seq: self.next_seq,
             total,
             truncated,
+            evicted,
             sessions: items,
         }
     }
@@ -380,6 +414,7 @@ impl Snapshot<'_> {
             self.next_seq,
             self.total,
             self.truncated,
+            self.evicted,
             self.sessions.iter().copied(),
         )
     }
@@ -390,6 +425,7 @@ fn format_snapshot_json<'a>(
     next_seq: u64,
     total: usize,
     truncated: bool,
+    evicted: bool,
     sessions: impl ExactSizeIterator<Item = &'a FlowSession>,
 ) -> String {
     use std::fmt::Write;
@@ -397,8 +433,8 @@ fn format_snapshot_json<'a>(
     let mut out = String::with_capacity(96 + sessions.len() * 224);
     let _ = write!(
         out,
-        "{{\"baseSeq\":{},\"nextSeq\":{},\"total\":{},\"truncated\":{},\"sessions\":[",
-        base_seq, next_seq, total, truncated
+        "{{\"baseSeq\":{},\"nextSeq\":{},\"total\":{},\"truncated\":{},\"evicted\":{},\"sessions\":[",
+        base_seq, next_seq, total, truncated, evicted
     );
     for (index, session) in sessions.enumerate() {
         if index > 0 {

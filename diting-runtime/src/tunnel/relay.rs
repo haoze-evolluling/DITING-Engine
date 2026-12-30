@@ -171,15 +171,13 @@ fn sniff_hosts(bytes: &[u8]) -> Vec<String> {
     hosts
 }
 
-fn proxy_target(engine: &Engine, address: SocketAddr, host: Option<&str>) -> Target {
-    host.and_then(|host| Target::domain(host, address.port()))
-        .or_else(|| {
-            engine
-                .domains()
-                .lookup(address.ip())
-                .and_then(|host| Target::domain(&host, address.port()))
-        })
-        .unwrap_or(Target::Ip(address))
+pub(crate) fn dial_target_for(route: Route, address: SocketAddr, host: Option<&str>) -> Target {
+    if route == Route::Proxy {
+        host.and_then(|host| Target::domain(host, address.port()))
+            .unwrap_or(Target::Ip(address))
+    } else {
+        Target::Ip(address)
+    }
 }
 
 fn policy_blocks(engine: &Engine, key: &TcpKey, uid: i32, hosts: &[String]) -> bool {
@@ -272,11 +270,7 @@ pub async fn relay_tcp(
             }
         }
     }
-    let dial_target = if route == Route::Proxy {
-        proxy_target(&engine, target, sniffed_host.as_deref())
-    } else {
-        Target::Ip(target)
-    };
+    let dial_target = dial_target_for(route, target, sniffed_host.as_deref());
     let stream = match dialed {
         Some(result) => result,
         None => outbound.dial_tcp(route, dial_target).await,
@@ -508,11 +502,7 @@ pub async fn relay_udp(
         events.push_command(Event::UdpExpire { key, generation });
         return;
     }
-    let dial_target = if route == Route::Proxy && key.local.port != 53 {
-        proxy_target(&engine, target, None)
-    } else {
-        Target::Ip(target)
-    };
+    let dial_target = dial_target_for(route, target, None);
     let transport = match outbound.dial_udp(route, dial_target).await {
         Ok(transport) => transport,
         Err(error) => {
@@ -572,7 +562,10 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
-    use super::{is_sniffable_port, peek_needs_more, sniff_hosts, write_before_stall};
+    use super::{
+        dial_target_for, is_sniffable_port, peek_needs_more, sniff_hosts, write_before_stall,
+    };
+    use crate::outbound::{Route, Target};
 
     struct OneByte;
 
@@ -677,6 +670,34 @@ mod tests {
     fn unknown_and_empty_have_no_host() {
         assert!(sniff_hosts(b"").is_empty());
         assert!(sniff_hosts(b"\x00\x01\x02not-a-handshake").is_empty());
+    }
+
+    #[test]
+    fn proxy_dial_target_uses_a_known_host_and_falls_back_to_the_ip() {
+        let address: std::net::SocketAddr = "203.0.113.10:443".parse().expect("address");
+        assert_eq!(
+            dial_target_for(Route::Proxy, address, Some("Example.COM.")),
+            Target::Domain {
+                host: "example.com".to_string(),
+                port: 443,
+            }
+        );
+        assert_eq!(
+            dial_target_for(Route::Proxy, address, None),
+            Target::Ip(address)
+        );
+        assert_eq!(
+            dial_target_for(Route::Proxy, address, Some("203.0.113.10")),
+            Target::Ip(address)
+        );
+        assert_eq!(
+            dial_target_for(Route::Proxy, address, Some("bad host")),
+            Target::Ip(address)
+        );
+        assert_eq!(
+            dial_target_for(Route::Direct, address, Some("example.com")),
+            Target::Ip(address)
+        );
     }
     #[tokio::test]
     async fn relay_forwards_both_directions_and_preserves_half_close() {

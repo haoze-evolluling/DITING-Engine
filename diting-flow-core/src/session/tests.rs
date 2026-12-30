@@ -61,8 +61,9 @@ fn incremental_snapshot_only_returns_newer_changes() {
     assert_eq!(delta.sessions[0].key.dst_ip, FlowAddr::parse("2.2.2.2"));
     assert_eq!(delta.next_seq, 2);
 
-    let (next_seq, collected) = table.collect_since(seq_a);
-    let owned = OwnedSnapshot::from_collected(seq_a, next_seq, collected, 0);
+    let (next_seq, collected, evicted) = table.collect_since(seq_a);
+    assert!(!evicted);
+    let owned = OwnedSnapshot::from_collected_with_gap(seq_a, next_seq, collected, 0, evicted);
     assert_eq!(owned.to_json(), delta.to_json());
     assert!(table.collect_since(next_seq).1.is_empty());
 }
@@ -84,8 +85,8 @@ fn snapshot_limit_reports_truncation() {
     assert_eq!(snapshot.sessions.len(), 2);
     assert!(snapshot.truncated);
 
-    let (next_seq, collected) = table.collect_since(0);
-    let owned = OwnedSnapshot::from_collected(0, next_seq, collected, 2);
+    let (next_seq, collected, evicted) = table.collect_since(0);
+    let owned = OwnedSnapshot::from_collected_with_gap(0, next_seq, collected, 2, evicted);
     assert_eq!(owned.to_json(), snapshot.to_json());
 }
 
@@ -163,4 +164,62 @@ fn the_direct_writer_escapes_string_fields() {
     assert_eq!(value["sessions"][0]["package"], "com.ex\tample");
     assert_eq!(value["sessions"][0]["domain"], "odd\"name\ntrailing\\");
     assert_eq!(value["sessions"][0]["upBytes"], 3);
+}
+
+#[test]
+fn total_bytes_saturates_instead_of_overflowing() {
+    let mut table = FlowTable::new(8);
+    let k = key("tcp", "1.1.1.1", 443, 1);
+    table.record(event(k.clone(), u64::MAX, 10, FlowStatus::Active, 1));
+    table.record(event(k, 5, u64::MAX, FlowStatus::Active, 2));
+    let snapshot = table.snapshot(0, 0);
+    let session = &snapshot.sessions[0];
+    assert_eq!(session.up_bytes, u64::MAX);
+    assert_eq!(session.down_bytes, u64::MAX);
+    assert_eq!(session.total_bytes(), u64::MAX);
+}
+
+#[test]
+fn collect_since_reports_an_eviction_gap() {
+    let mut table = FlowTable::new(2);
+    let a = key("tcp", "1.1.1.1", 443, 1);
+    let b = key("tcp", "2.2.2.2", 443, 2);
+    let c = key("tcp", "3.3.3.3", 443, 3);
+    table.record(event(a.clone(), 1, 1, FlowStatus::Active, 10));
+    table.record(event(b.clone(), 1, 1, FlowStatus::Active, 20));
+    table.record(event(a, 1, 1, FlowStatus::Active, 30));
+    table.record(event(c, 1, 1, FlowStatus::Active, 40));
+    let (next_seq, collected, evicted) = table.collect_since(1);
+    assert_eq!(next_seq, 4);
+    assert!(evicted, "seq 2 was evicted after sinceSeq 1");
+    let mut sequences: Vec<u64> = collected.iter().map(FlowSession::seq).collect();
+    sequences.sort_unstable();
+    assert_eq!(sequences, vec![3, 4]);
+    let (_, _, evicted) = table.collect_since(2);
+    assert!(!evicted, "sinceSeq 2 already covered the evicted update");
+    let snapshot = table.snapshot(1, 0);
+    assert!(snapshot.evicted);
+    let value: serde_json::Value = serde_json::from_str(&snapshot.to_json()).unwrap();
+    assert_eq!(value["evicted"], true);
+    assert_eq!(table.dropped(), 1);
+}
+
+#[test]
+fn reset_keeps_sequences_monotonic_and_reports_the_cleared_gap() {
+    let mut table = FlowTable::new(8);
+    let a = key("tcp", "1.1.1.1", 443, 1);
+    table.record(event(a.clone(), 1, 1, FlowStatus::Active, 1));
+    table.reset();
+    assert_eq!(table.next_seq(), 1);
+    assert!(table.is_empty());
+    let (_, collected, evicted) = table.collect_since(0);
+    assert!(evicted);
+    assert!(collected.is_empty());
+    table.record(event(a, 1, 1, FlowStatus::Active, 2));
+    assert_eq!(table.next_seq(), 2);
+    let (next_seq, collected, evicted) = table.collect_since(1);
+    assert_eq!(next_seq, 2);
+    assert!(!evicted);
+    assert_eq!(collected.len(), 1);
+    assert_eq!(collected[0].seq(), 2);
 }

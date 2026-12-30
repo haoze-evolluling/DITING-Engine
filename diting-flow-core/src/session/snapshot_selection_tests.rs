@@ -69,6 +69,7 @@ fn original_snapshot(
         next_seq,
         total,
         truncated,
+        evicted: false,
         sessions: items,
     }
 }

@@ -38,13 +38,13 @@ impl Engine {
         let Ok(table) = self.flows.lock() else {
             return concat!(
                 "{\"baseSeq\":0,\"nextSeq\":0,\"total\":0,",
-                "\"truncated\":false,\"sessions\":[]}"
+                "\"truncated\":false,\"evicted\":false,\"sessions\":[]}"
             )
             .to_string();
         };
-        let (next_seq, items) = table.collect_since(since_seq);
+        let (next_seq, items, evicted) = table.collect_since(since_seq);
         drop(table);
-        OwnedSnapshot::from_collected(since_seq, next_seq, items, limit).to_json()
+        OwnedSnapshot::from_collected_with_gap(since_seq, next_seq, items, limit, evicted).to_json()
     }
 
     pub fn flow_uid(&self, protocol: i32, app: IpEndpoint, server: IpEndpoint) -> i32 {

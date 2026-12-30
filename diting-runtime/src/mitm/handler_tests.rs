@@ -128,3 +128,99 @@ async fn a_split_http_request_waits_for_its_host_header() {
         vec!["ads.example.com"]
     );
 }
+
+async fn proxy_connect_line(hostname: Option<&str>, mapped: Option<(&str, &str)>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::sync::{mpsc, oneshot};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind proxy");
+    let proxy_addr = listener.local_addr().expect("proxy address");
+    let (line_tx, line_rx) = oneshot::channel();
+    let proxy = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).await.expect("read connect");
+            if read == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..read]);
+        }
+        let line = String::from_utf8_lossy(&head)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let _ = line_tx.send(line);
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .expect("write connect reply");
+        let _ = stream.shutdown().await;
+        let mut sink = [0u8; 64];
+        while stream.read(&mut sink).await.unwrap_or(0) > 0 {}
+    });
+
+    let engine = Arc::new(Engine::new());
+    if let Some((ip, domain)) = mapped {
+        engine
+            .domains()
+            .remember(ip.parse().expect("ip"), domain, 300);
+    }
+    let config = format!(
+        r#"{{"enabled":true,"protocol":"http","host":"127.0.0.1","port":{},"scope":"all"}}"#,
+        proxy_addr.port()
+    );
+    assert!(engine.configure_outbound_proxy(&config).is_empty());
+    let events = Arc::new(Events::new(64));
+    let counters = Arc::new(TunnelCounters::default());
+    let key = TcpKey::new(
+        "10.0.0.1:443".parse().expect("local"),
+        "10.0.0.2:1234".parse().expect("remote"),
+    );
+    let flow = FlowKey::new(key, 0);
+    let context = FlowContext {
+        uid: 0,
+        app: "test".to_string(),
+    };
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(Inbound::Data(b"hello".to_vec()))
+        .await
+        .expect("send");
+    drop(tx);
+    let stream = ClientStream::new(Arc::clone(&engine), Arc::clone(&events), flow, 0, rx);
+    let cancel = Cancel::never();
+    let limits = MitmLimits::default();
+    let peek = RelayPeek {
+        engine: &engine,
+        counters: &counters,
+        flow,
+        context: &context,
+        cancel: &cancel,
+        limits: &limits,
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        peek.run(hostname, stream),
+    )
+    .await
+    .expect("relay finishes");
+    let line = line_rx.await.expect("proxy line");
+    proxy.await.expect("proxy task");
+    line
+}
+
+#[tokio::test]
+async fn relay_peeked_passes_the_known_hostname_to_the_proxy() {
+    let line = proxy_connect_line(Some("sni.example"), None).await;
+    assert_eq!(line, "CONNECT sni.example:443 HTTP/1.1");
+}
+
+#[tokio::test]
+async fn relay_peeked_does_not_use_the_domain_map_without_a_host() {
+    let line = proxy_connect_line(None, Some(("10.0.0.1", "mapped.example"))).await;
+    assert_eq!(line, "CONNECT 10.0.0.1:443 HTTP/1.1");
+}
