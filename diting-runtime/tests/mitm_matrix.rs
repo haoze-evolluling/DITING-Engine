@@ -179,6 +179,46 @@ async fn injected_html_responses_drop_stale_validators() {
 }
 
 #[tokio::test]
+async fn multi_field_content_encoding_passes_through_untouched() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, _ca_pem) = start_mitm(&engine, &authority, "multi-encoding");
+    cosmetic_rules(&engine);
+
+    let compressed = {
+        let cursor =
+            std::io::Cursor::new(b"<html><head></head><body>zipped</body></html>".to_vec());
+        let mut encoder = async_compression::tokio::bufread::GzipEncoder::new(cursor);
+        let mut out = Vec::new();
+        encoder.read_to_end(&mut out).await.expect("gzip encode");
+        out
+    };
+    let reply = HttpReply::with_type(200, "OK", "text/html", &compressed)
+        .header("Content-Encoding", "identity")
+        .header("Content-Encoding", "gzip");
+    let origin = Origin::start_plain(OriginMode::Http(reply)).await;
+    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 40017), TEST_APP);
+    let mut client = harness.client();
+    client
+        .write_all(&http_get("example.test", "/", "text/html"))
+        .await
+        .expect("write the request");
+    let response = ResponseReader::new()
+        .read(&mut client)
+        .await
+        .expect("read the response");
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, compressed, "the encoded body is untouched");
+    let encodings: Vec<&str> = response
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("content-encoding"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(encodings, vec!["identity", "gzip"]);
+}
+
+#[tokio::test]
 async fn the_local_asset_host_answers_without_touching_an_upstream() {
     let authority = TestAuthority::new();
     let engine = Arc::new(Engine::new());

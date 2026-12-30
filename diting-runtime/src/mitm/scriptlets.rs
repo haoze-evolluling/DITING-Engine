@@ -5,7 +5,7 @@
 //! (same license as this project) and keeps the same six scriptlets so the
 //! behaviour users see matches the reference implementation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use diting_cosmetic_core::host::{normalize_host, query_escape};
 
@@ -93,10 +93,11 @@ pub struct ScriptletRule {
 
 #[derive(Debug, Default)]
 pub struct ScriptletStore {
-    all: Vec<ScriptletRule>,
-    by_host: HashMap<String, Vec<ScriptletRule>>,
-    exceptions: Vec<ScriptletRule>,
-    exceptions_by_host: HashMap<String, Vec<ScriptletRule>>,
+    rules: Vec<ScriptletRule>,
+    all: Vec<usize>,
+    by_host: HashMap<String, Vec<usize>>,
+    exceptions: Vec<usize>,
+    exceptions_by_host: HashMap<String, Vec<usize>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -134,39 +135,35 @@ impl ScriptletStore {
     pub fn new(rules: Vec<ScriptletRule>) -> ScriptletStore {
         let mut store = ScriptletStore::default();
         for mut rule in rules {
-            rule.domains = rule
-                .domains
-                .iter()
-                .filter_map(|domain| normalize_scriptlet_domain(domain))
-                .collect();
-            let positive: Vec<&String> = rule
+            rule.domains = normalize_scriptlet_domains(&rule.domains);
+            let positive: Vec<String> = rule
                 .domains
                 .iter()
                 .filter(|domain| !domain.starts_with('~'))
+                .cloned()
                 .collect();
-            if rule.exception {
+            let exception = rule.exception;
+            let index = store.rules.len();
+            store.rules.push(rule);
+            if exception {
                 if positive.is_empty() {
-                    store.exceptions.push(rule);
+                    store.exceptions.push(index);
                 } else {
                     for domain in positive {
                         store
                             .exceptions_by_host
-                            .entry(domain.clone())
+                            .entry(domain)
                             .or_default()
-                            .push(rule.clone());
+                            .push(index);
                     }
                 }
                 continue;
             }
             if positive.is_empty() {
-                store.all.push(rule);
+                store.all.push(index);
             } else {
                 for domain in positive {
-                    store
-                        .by_host
-                        .entry(domain.clone())
-                        .or_default()
-                        .push(rule.clone());
+                    store.by_host.entry(domain).or_default().push(index);
                 }
             }
         }
@@ -223,39 +220,74 @@ impl ScriptletStore {
         if host.is_empty() {
             return Vec::new();
         }
-        let mut exceptions: Vec<&ScriptletRule> = self
+        let mut exception_indices: Vec<usize> = self
             .exceptions
             .iter()
-            .filter(|rule| !negated_for(rule, &host))
+            .copied()
+            .filter(|&index| !negated_for(&self.rules[index], &host))
             .collect();
-        for (domain, rules) in &self.exceptions_by_host {
+        for (domain, indices) in &self.exceptions_by_host {
             if domain_matches(&host, domain) {
-                exceptions.extend(rules.iter().filter(|rule| !negated_for(rule, &host)));
+                exception_indices.extend(
+                    indices
+                        .iter()
+                        .copied()
+                        .filter(|&index| !negated_for(&self.rules[index], &host)),
+                );
             }
         }
+        exception_indices.sort_unstable();
+        exception_indices.dedup();
+        let exceptions: Vec<&ScriptletRule> = exception_indices
+            .into_iter()
+            .map(|index| &self.rules[index])
+            .collect();
 
-        let mut out = Vec::new();
-        for rule in &self.all {
-            if !negated_for(rule, &host) && !suppressed(rule, &exceptions) {
-                out.push(rule);
-            }
-        }
-        for (domain, rules) in &self.by_host {
+        let mut matched: Vec<usize> = self
+            .all
+            .iter()
+            .copied()
+            .filter(|&index| {
+                let rule = &self.rules[index];
+                !negated_for(rule, &host) && !suppressed(rule, &exceptions)
+            })
+            .collect();
+        for (domain, indices) in &self.by_host {
             if !domain_matches(&host, domain) {
                 continue;
             }
-            for rule in rules {
+            for &index in indices {
+                let rule = &self.rules[index];
                 if !negated_for(rule, &host) && !suppressed(rule, &exceptions) {
-                    out.push(rule);
+                    matched.push(index);
                 }
             }
         }
-        out
+        matched.sort_unstable();
+        matched.dedup();
+        matched
+            .into_iter()
+            .map(|index| &self.rules[index])
+            .collect()
     }
 }
 
 fn domain_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
+}
+
+fn normalize_scriptlet_domains(domains: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(domains.len());
+    for domain in domains
+        .iter()
+        .filter_map(|domain| normalize_scriptlet_domain(domain))
+    {
+        if seen.insert(domain.clone()) {
+            normalized.push(domain);
+        }
+    }
+    normalized
 }
 
 fn normalize_scriptlet_domain(raw: &str) -> Option<String> {
@@ -352,5 +384,44 @@ mod tests {
         let safe = store.invocations_js("safe.example.com");
         assert!(safe.contains("set-constant"), "{safe}");
         assert!(!safe.contains("noeval"), "{safe}");
+    }
+
+    #[test]
+    fn a_rule_listed_for_several_matching_domains_is_invoked_once() {
+        let store = ScriptletStore::from_json(
+            r#"[{"domains":["example.com","www.example.com","example.com"],"name":"set-constant","args":["foo","false"],"isException":false},
+                {"domains":["example.com","www.example.com"],"name":"noeval","args":[],"isException":true},
+                {"domains":["example.com","www.example.com"],"name":"noeval","args":[],"isException":false}]"#,
+        )
+        .expect("valid payload");
+        let js = store.invocations_js("www.example.com");
+        assert_eq!(
+            js.matches("window.__diting_filter.invoke(").count(),
+            1,
+            "{js}"
+        );
+        assert!(js.contains("set-constant"), "{js}");
+        assert!(!js.contains("noeval"), "{js}");
+    }
+
+    #[test]
+    fn scriptlet_invocations_follow_configuration_order() {
+        let store = ScriptletStore::from_json(
+            r#"[{"domains":["example.com","www.example.com"],"name":"a","args":[],"isException":false},
+                {"domains":[],"name":"b","args":[],"isException":false},
+                {"domains":["www.example.com"],"name":"c","args":[],"isException":false}]"#,
+        )
+        .expect("valid payload");
+        let js = store.invocations_js("www.example.com");
+        let a = js.find("\"a\"").expect("rule a");
+        let b = js.find("\"b\"").expect("rule b");
+        let c = js.find("\"c\"").expect("rule c");
+        assert!(a < b && b < c, "{js}");
+        let matched: Vec<&str> = store
+            .matches("www.example.com")
+            .iter()
+            .map(|rule| rule.name.as_str())
+            .collect();
+        assert_eq!(matched, vec!["a", "b", "c"]);
     }
 }

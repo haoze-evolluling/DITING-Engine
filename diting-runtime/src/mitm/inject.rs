@@ -44,11 +44,52 @@ pub fn is_html(content_type: &str) -> bool {
 
 pub fn strip_accept_encoding(headers: &mut HeaderMap) {
     let accepts_html = headers
-        .get(http::header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(request_accepts_html);
+        .get_all(http::header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(request_accepts_html);
     if accepts_html {
         headers.remove(ACCEPT_ENCODING);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyEncoding {
+    Identity,
+    Gzip,
+    Deflate,
+    Unsupported,
+}
+
+fn response_encodings(headers: &HeaderMap) -> Option<Vec<String>> {
+    let mut encodings = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING) {
+        let Ok(text) = value.to_str() else {
+            return None;
+        };
+        for part in text.split(',') {
+            let part = part.trim();
+            if !part.is_empty() {
+                encodings.push(part.to_ascii_lowercase());
+            }
+        }
+    }
+    Some(encodings)
+}
+
+pub fn encoding_is_identity(headers: &HeaderMap) -> bool {
+    response_encodings(headers)
+        .is_some_and(|encodings| encodings.iter().all(|encoding| encoding == "identity"))
+}
+
+fn response_encoding(headers: &HeaderMap) -> BodyEncoding {
+    let encodings = response_encodings(headers);
+    match encodings.as_deref() {
+        Some([]) => BodyEncoding::Identity,
+        Some([only]) if only == "identity" => BodyEncoding::Identity,
+        Some([only]) if only == "gzip" => BodyEncoding::Gzip,
+        Some([only]) if only == "deflate" => BodyEncoding::Deflate,
+        _ => BodyEncoding::Unsupported,
     }
 }
 
@@ -86,14 +127,9 @@ pub async fn inject_html_limited(
     permit: Option<TransformPermit>,
 ) -> Response<ResponseBody> {
     let (mut parts, body) = upstream.into_parts();
-    let encoding = parts
-        .headers
-        .get(CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+    let encoding = response_encoding(&parts.headers);
 
-    if !matches!(encoding.as_str(), "" | "identity" | "gzip" | "deflate") {
+    if matches!(encoding, BodyEncoding::Unsupported) {
         let body = limited_response_body(
             passthrough_body(body),
             limits.max_raw_bytes,
@@ -102,20 +138,24 @@ pub async fn inject_html_limited(
         return Response::from_parts(parts, body);
     }
 
-    let reader: Box<dyn AsyncRead + Send + Unpin> = match encoding.as_str() {
-        "gzip" => Box::new(GzipDecoder::new(BufReader::new(body_reader(
+    let reader: Box<dyn AsyncRead + Send + Unpin> = match encoding {
+        BodyEncoding::Gzip => Box::new(GzipDecoder::new(BufReader::new(body_reader(
             body,
             limits.max_raw_bytes,
         )))),
-        "deflate" => match deflate_reader(body_reader(body, limits.max_raw_bytes)).await {
-            Ok(reader) => reader,
-            Err(error) => {
-                return crate::mitm::local::bad_gateway(&format!(
-                    "response body read failed: {error}"
-                ))
+        BodyEncoding::Deflate => {
+            match deflate_reader(body_reader(body, limits.max_raw_bytes)).await {
+                Ok(reader) => reader,
+                Err(error) => {
+                    return crate::mitm::local::bad_gateway(&format!(
+                        "response body read failed: {error}"
+                    ))
+                }
             }
-        },
-        _ => Box::new(body_reader(body, limits.max_raw_bytes)),
+        }
+        BodyEncoding::Identity | BodyEncoding::Unsupported => {
+            Box::new(body_reader(body, limits.max_raw_bytes))
+        }
     };
 
     parts.headers.remove(http::header::CONTENT_LENGTH);
@@ -363,6 +403,46 @@ mod tests {
         headers.insert(http::header::ACCEPT, "application/json".parse().unwrap());
         strip_accept_encoding(&mut headers);
         assert_eq!(headers.get(ACCEPT_ENCODING).unwrap(), "gzip, br");
+    }
+
+    #[test]
+    fn multi_field_accept_headers_are_checked_together() {
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT_ENCODING, "gzip, br".parse().unwrap());
+        headers.append(http::header::ACCEPT, "application/json".parse().unwrap());
+        headers.append(http::header::ACCEPT, "text/html,*/*".parse().unwrap());
+        strip_accept_encoding(&mut headers);
+        assert!(headers.get(ACCEPT_ENCODING).is_none());
+    }
+
+    #[test]
+    fn multi_field_content_encodings_are_not_misread() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "identity".parse().unwrap());
+        headers.append(CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert!(!encoding_is_identity(&headers));
+        assert_eq!(response_encoding(&headers), BodyEncoding::Unsupported);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+        headers.append(CONTENT_ENCODING, "identity".parse().unwrap());
+        assert!(!encoding_is_identity(&headers));
+        assert_eq!(response_encoding(&headers), BodyEncoding::Unsupported);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "identity".parse().unwrap());
+        assert!(encoding_is_identity(&headers));
+        assert_eq!(response_encoding(&headers), BodyEncoding::Identity);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "gzip, identity".parse().unwrap());
+        assert!(!encoding_is_identity(&headers));
+        assert_eq!(response_encoding(&headers), BodyEncoding::Unsupported);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+        assert!(!encoding_is_identity(&headers));
+        assert_eq!(response_encoding(&headers), BodyEncoding::Gzip);
     }
 
     #[test]

@@ -33,6 +33,15 @@ fn an_empty_exemption_list_round_trips() {
 }
 
 #[test]
+fn non_finite_rates_are_rejected() {
+    for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut encoded = encode_config(&config());
+        encoded[2..10].copy_from_slice(&rate.to_bits().to_le_bytes());
+        assert!(decode_config(&encoded).is_err(), "rate={rate}");
+    }
+}
+
+#[test]
 fn a_stale_layout_or_a_truncated_config_is_rejected() {
     let mut encoded = encode_config(&config());
     encoded[0] = LAYOUT_VERSION + 1;

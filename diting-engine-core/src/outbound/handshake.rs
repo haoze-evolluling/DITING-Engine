@@ -130,26 +130,47 @@ struct Status {
 
 async fn read_status(stream: &mut TcpStream) -> Result<Status, String> {
     let mut head = Vec::with_capacity(256);
-    let mut chunk = [0u8; 512];
+    let mut probe = vec![0u8; HTTP_HEAD_MAX];
     loop {
-        if head.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-        if head.len() > HTTP_HEAD_MAX {
+        let start = head.len();
+        if start >= HTTP_HEAD_MAX {
             return Err("HTTP CONNECT response: header too large".to_string());
         }
-        match stream.read(&mut chunk).await {
+        probe[..start].copy_from_slice(&head);
+        let count = match stream.peek(&mut probe[start..]).await {
             Ok(0) => return Err("HTTP CONNECT response: unexpected end of file".to_string()),
-            Ok(count) => head.extend_from_slice(&chunk[..count]),
+            Ok(count) => count,
             Err(error) => return Err(format!("HTTP CONNECT response: {error}")),
+        };
+        let available = start + count;
+        if let Some(index) = find_header_end(&probe[..available]) {
+            let to_consume = index + 4 - start;
+            let mut consumed = vec![0u8; to_consume];
+            stream
+                .read_exact(&mut consumed)
+                .await
+                .map_err(|error| format!("HTTP CONNECT response: {error}"))?;
+            let line = probe[..index]
+                .split(|byte| *byte == b'\n')
+                .next()
+                .map(|line| String::from_utf8_lossy(line).trim().to_string())
+                .unwrap_or_default();
+            return parse_status_line(&line);
+        }
+        let mut consumed = vec![0u8; count];
+        stream
+            .read_exact(&mut consumed)
+            .await
+            .map_err(|error| format!("HTTP CONNECT response: {error}"))?;
+        head.extend_from_slice(&probe[start..available]);
+        if head.len() >= HTTP_HEAD_MAX {
+            return Err("HTTP CONNECT response: header too large".to_string());
         }
     }
-    let line = head
-        .split(|byte| *byte == b'\n')
-        .next()
-        .map(|line| String::from_utf8_lossy(line).trim().to_string())
-        .unwrap_or_default();
-    parse_status_line(&line)
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 fn parse_status_line(line: &str) -> Result<Status, String> {
@@ -180,5 +201,82 @@ mod tests {
         let status = parse_status_line("HTTP/1.1 200").expect("status");
         assert_eq!(status.text, "200");
         assert!(parse_status_line("nonsense").is_err());
+    }
+
+    async fn connect_origin(
+        chunks: Vec<&'static [u8]>,
+    ) -> (TcpStream, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 256];
+            loop {
+                let read = socket.read(&mut chunk).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            for (index, part) in chunks.iter().enumerate() {
+                if index > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let _ = socket.write_all(part).await;
+            }
+        });
+        let stream = TcpStream::connect(address).await.expect("connect");
+        (stream, server)
+    }
+
+    #[tokio::test]
+    async fn a_connect_response_keeps_bytes_after_the_header() {
+        let (mut stream, server) = connect_origin(vec![
+            b"HTTP/1.1 200 Connection Established\r\n\r\nSSH-2.0-banner",
+        ])
+        .await;
+        http_connect(&mut stream, "", "", "example.com:443")
+            .await
+            .expect("CONNECT succeeds");
+        let mut banner = [0u8; 14];
+        stream.read_exact(&mut banner).await.expect("read banner");
+        assert_eq!(&banner, b"SSH-2.0-banner");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn a_fragmented_connect_header_is_read_without_losing_data() {
+        let (mut stream, server) = connect_origin(vec![
+            b"HTTP/1.1 200 OK\r\nX-Test: yes\r\n\r",
+            b"\nfirst-payload",
+        ])
+        .await;
+        http_connect(&mut stream, "", "", "example.com:443")
+            .await
+            .expect("CONNECT succeeds");
+        let mut payload = [0u8; 13];
+        stream.read_exact(&mut payload).await.expect("read payload");
+        assert_eq!(&payload, b"first-payload");
+        server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_connect_header_is_rejected() {
+        let mut reply = b"HTTP/1.1 200 OK\r\nX-Big: ".to_vec();
+        reply.extend_from_slice(&vec![b'a'; HTTP_HEAD_MAX + 16]);
+        reply.extend_from_slice(b"\r\n\r\n");
+        let reply: &'static [u8] = Box::leak(reply.into_boxed_slice());
+        let (mut stream, server) = connect_origin(vec![reply]).await;
+        let error = http_connect(&mut stream, "", "", "example.com:443")
+            .await
+            .expect_err("oversized header must fail");
+        assert!(error.contains("header too large"), "{error}");
+        server.await.expect("server task");
     }
 }

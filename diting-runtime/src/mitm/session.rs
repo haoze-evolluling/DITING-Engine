@@ -920,17 +920,7 @@ fn response_content_length(response: &Response<Incoming>) -> Option<u64> {
 }
 
 fn response_encoding_is_identity(response: &Response<Incoming>) -> bool {
-    match response
-        .headers()
-        .get(http::header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-    {
-        None => true,
-        Some(value) => {
-            let value = value.trim();
-            value.is_empty() || value.eq_ignore_ascii_case("identity")
-        }
-    }
+    inject::encoding_is_identity(response.headers())
 }
 
 fn is_html(response: &Response<Incoming>) -> bool {

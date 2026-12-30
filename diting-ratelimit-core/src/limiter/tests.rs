@@ -226,15 +226,40 @@ fn the_idle_sweep_removes_nothing_because_a_used_bucket_is_never_full() {
 }
 
 #[test]
-fn a_backwards_clock_takes_tokens_away() {
+fn a_backwards_clock_does_not_take_tokens_away() {
     let limiter = RateLimiter::new(&config(true, 1.0, 5, 32, 128, &[]));
     let client = address("10.0.0.9");
     for _ in 0..5 {
         assert!(limiter.allow(client.as_ref(), NOW, DEFAULT_MAX_BUCKETS));
     }
     assert!(limiter.allow(client.as_ref(), NOW + 10_000_000_000, DEFAULT_MAX_BUCKETS));
+    for _ in 0..4 {
+        assert!(limiter.allow(client.as_ref(), NOW + 5_000_000_000, DEFAULT_MAX_BUCKETS));
+    }
     assert!(!limiter.allow(client.as_ref(), NOW + 5_000_000_000, DEFAULT_MAX_BUCKETS));
-    assert!(!limiter.allow(client.as_ref(), NOW + 5_000_000_000, DEFAULT_MAX_BUCKETS));
+    assert!(!limiter.allow(client.as_ref(), NOW + 10_000_000_000, DEFAULT_MAX_BUCKETS));
+    assert!(limiter.allow(client.as_ref(), NOW + 11_000_000_000, DEFAULT_MAX_BUCKETS));
+}
+
+#[test]
+fn non_finite_rates_fall_back_to_the_default() {
+    for rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let limiter = RateLimiter::new(&config(true, rate, 5, 32, 128, &[]));
+        assert_eq!(limiter.info().config.rate, DEFAULT_RATE, "rate={rate}");
+        let client = address("192.0.2.70");
+        assert!(limiter.allow(client.as_ref(), NOW, DEFAULT_MAX_BUCKETS));
+        assert!(limiter.allow(client.as_ref(), NOW + 20_000_000, DEFAULT_MAX_BUCKETS));
+    }
+}
+
+#[test]
+fn a_non_finite_rate_update_keeps_buckets_usable() {
+    let limiter = RateLimiter::new(&config(true, 1.0, 2, 32, 128, &[]));
+    let client = address("192.0.2.71");
+    assert!(limiter.allow(client.as_ref(), NOW, DEFAULT_MAX_BUCKETS));
+    limiter.configure(&config(true, f64::NAN, 2, 32, 128, &[]));
+    assert_eq!(limiter.info().config.rate, DEFAULT_RATE);
+    assert!(limiter.allow(client.as_ref(), NOW + 1_000_000_000, DEFAULT_MAX_BUCKETS));
 }
 
 #[test]

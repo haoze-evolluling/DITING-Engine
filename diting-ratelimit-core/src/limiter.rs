@@ -26,7 +26,7 @@ impl Config {
     pub fn normalized(&self) -> Normalized {
         Normalized {
             enabled: self.enabled,
-            rate: if self.rate <= 0.0 {
+            rate: if !self.rate.is_finite() || self.rate <= 0.0 {
                 DEFAULT_RATE
             } else {
                 self.rate
@@ -77,9 +77,14 @@ impl Bucket {
     }
 
     fn allow(&mut self, now_ns: i128) -> bool {
-        let elapsed = (now_ns - self.last_refill_ns) as f64 / 1e9;
-        self.last_refill_ns = now_ns;
-        self.tokens += elapsed * self.rate;
+        let elapsed_ns = now_ns.saturating_sub(self.last_refill_ns);
+        if elapsed_ns > 0 {
+            self.last_refill_ns = now_ns;
+            let refill = elapsed_ns as f64 / 1e9 * self.rate;
+            if refill > 0.0 {
+                self.tokens = (self.tokens + refill).min(self.burst);
+            }
+        }
         if self.tokens > self.burst {
             self.tokens = self.burst;
         }
@@ -91,7 +96,7 @@ impl Bucket {
     }
 
     fn is_idle(&self, now_ns: i128) -> bool {
-        self.tokens >= self.burst && (now_ns - self.last_refill_ns) > IDLE_AFTER_NS
+        self.tokens >= self.burst && now_ns.saturating_sub(self.last_refill_ns) > IDLE_AFTER_NS
     }
 }
 

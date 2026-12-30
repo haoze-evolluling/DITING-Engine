@@ -24,6 +24,9 @@ pub fn decode_config(data: &[u8]) -> Result<Config, String> {
     reader.layout("config")?;
     let enabled = reader.u8("enabled")? != 0;
     let rate = f64::from_bits(reader.u64("rate")?);
+    if !rate.is_finite() {
+        return Err(format!("config rate is not finite: {rate}"));
+    }
     let burst = reader.i64("burst")?;
     let ipv4_prefix = reader.i64("ipv4 prefix")?;
     let ipv6_prefix = reader.i64("ipv6 prefix")?;

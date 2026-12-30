@@ -100,6 +100,18 @@ fn a_null_handle_allows_and_ignores_cleanup() {
 }
 
 #[test]
+fn a_non_finite_rate_payload_is_rejected() {
+    let mut payload = encode_config(&config());
+    payload[2..10].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+    let mut handle: *mut RateLimiter = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { diting_ratelimit_new(payload.as_ptr(), payload.len(), &mut handle) },
+        STATUS_BAD_ARGUMENT
+    );
+    assert!(handle.is_null());
+}
+
+#[test]
 fn a_bad_config_payload_is_rejected() {
     let mut handle: *mut RateLimiter = std::ptr::null_mut();
     let garbage = [9u8, 9, 9];
