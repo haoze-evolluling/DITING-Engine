@@ -89,9 +89,7 @@ async fn query_udp(
         return Err(last_error);
     };
     let response = &buffer[..read];
-    if let Err(error) = accept_response(query, response) {
-        return Err(error);
-    }
+    accept_response(query, response)?;
 
     if is_truncated(response) {
         if let Ok(full) = query_tcp(dialer, host, port, query).await {

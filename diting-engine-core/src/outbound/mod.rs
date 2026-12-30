@@ -42,7 +42,7 @@ impl Target {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
         });
-        valid.then(|| Self::Domain { host, port })
+        valid.then_some(Self::Domain { host, port })
     }
 
     pub fn address_text(&self) -> String {

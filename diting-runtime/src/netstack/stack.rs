@@ -208,13 +208,13 @@ impl Netstack {
                 let fin = packet.fin();
                 let rst = packet.rst();
                 let psh = packet.psh();
-                let valid_control = match (syn, fin, rst, psh) {
+                let valid_control = matches!(
+                    (syn, fin, rst, psh),
                     (false, false, false, _)
-                    | (true, false, false, _)
-                    | (false, true, false, _)
-                    | (false, false, true, _) => true,
-                    _ => false,
-                };
+                        | (true, false, false, _)
+                        | (false, true, false, _)
+                        | (false, false, true, _)
+                );
                 if !valid_control {
                     self.stats.malformed += 1;
                     return;

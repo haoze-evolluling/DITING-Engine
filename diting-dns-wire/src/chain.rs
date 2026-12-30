@@ -396,10 +396,11 @@ fn reachable_set(qnames: &[String], targets: &[AliasTarget]) -> HashSet<String> 
     }
     while let Some(name) = pending.pop() {
         for target in targets {
-            if target.owner == name && reachable.len() < MAX_REACHABLE {
-                if reachable.insert(target.name.clone()) {
-                    pending.push(target.name.clone());
-                }
+            if target.owner == name
+                && reachable.len() < MAX_REACHABLE
+                && reachable.insert(target.name.clone())
+            {
+                pending.push(target.name.clone());
             }
             if !target.dname || target.owner.is_empty() {
                 continue;

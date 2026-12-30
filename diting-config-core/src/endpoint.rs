@@ -144,9 +144,7 @@ fn valid_authority_port(authority: &str) -> bool {
             Some(index) => {
                 let host = &authority[..index];
                 let port = &authority[index + 1..];
-                !host.is_empty()
-                    && !host.contains(':')
-                    && (port.is_empty() || valid_port(port))
+                !host.is_empty() && !host.contains(':') && (port.is_empty() || valid_port(port))
             }
             None => !authority.is_empty(),
         }
