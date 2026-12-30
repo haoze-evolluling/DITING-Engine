@@ -2,6 +2,8 @@ use diting_go_compat::ip::{go_ip_string, to4};
 use diting_go_compat::netaddr::parse_ip;
 use diting_go_compat::text::{go_lower_trim_dot, go_trim_space};
 
+use crate::endpoint::valid_hostname;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     pub cname: String,
@@ -39,8 +41,12 @@ pub fn classify(targets: &[String]) -> Option<Entry> {
         if target.chars().any(char::is_control) {
             continue;
         }
+        let candidate = go_lower_trim_dot(target);
+        if !valid_hostname(&candidate) {
+            continue;
+        }
         if entry.cname.is_empty() {
-            entry.cname = go_lower_trim_dot(target);
+            entry.cname = candidate;
         }
     }
     if entry.is_empty() {

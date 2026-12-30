@@ -112,7 +112,7 @@ impl IpRuleStore {
         let mut store = Self::default();
         for raw in decoded {
             let Some(parsed) = parse_rule(&raw.cidr, raw.is_allow) else {
-                continue;
+                return Err(format!("SetIpRules: invalid CIDR {:?}", raw.cidr));
             };
             let index = store.rules.len() as u32;
             let is_allow = parsed.is_allow;
@@ -345,6 +345,35 @@ mod tests {
     fn malformed_payloads_are_reported() {
         assert!(IpRuleStore::from_json("[").is_err());
         assert!(IpRuleStore::from_json("").expect("empty").is_empty());
+    }
+
+    #[test]
+    fn invalid_cidrs_are_reported_instead_of_skipped() {
+        for payload in [
+            r#"[{"cidr":"10.0.0.0/33","isAllow":false}]"#,
+            r#"[{"cidr":"2001:db8::/129","isAllow":false}]"#,
+            r#"[{"cidr":" 10.0.0.0/8","isAllow":false}]"#,
+            r#"[{"cidr":"not-a-cidr","isAllow":false}]"#,
+            r#"[{"cidr":"","isAllow":false}]"#,
+        ] {
+            assert!(IpRuleStore::from_json(payload).is_err(), "{payload}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_ip_rule_payload_keeps_the_previous_rules() {
+        let engine = Engine::new();
+        engine.set_filter_dns(true);
+        engine
+            .set_ip_rules(r#"[{"cidr":"1.2.3.0/24","isAllow":false}]"#)
+            .expect("payload");
+        assert!(engine
+            .set_ip_rules(r#"[{"cidr":"1.2.3.0/99","isAllow":false}]"#)
+            .is_err());
+        assert_eq!(
+            engine.ip_rules_blocked(["1.2.3.4"].into_iter()),
+            Some("ip_rule=1.2.3.0/24".to_string())
+        );
     }
 
     #[test]

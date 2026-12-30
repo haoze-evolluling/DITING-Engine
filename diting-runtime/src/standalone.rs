@@ -478,12 +478,28 @@ async fn serve_tcp_connection(
             continue;
         };
         crate::dns::remember_answers(&engine, &query, &response);
-        stream
-            .write_all(&(response.len() as u16).to_be_bytes())
-            .await?;
-        stream.write_all(&response).await?;
-        stream.flush().await?;
+        if let Err(error) = write_tcp_response(&mut stream, &response).await {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                engine.log_error(&error.to_string());
+            }
+            return Err(error);
+        }
     }
+}
+
+async fn write_tcp_response(stream: &mut TcpStream, response: &[u8]) -> std::io::Result<()> {
+    let length = u16::try_from(response.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Standalone TCP response of {} bytes exceeds the 65535-byte limit",
+                response.len()
+            ),
+        )
+    })?;
+    stream.write_all(&length.to_be_bytes()).await?;
+    stream.write_all(response).await?;
+    stream.flush().await
 }
 
 #[cfg(test)]
@@ -532,6 +548,23 @@ mod tests {
             0,
             "a partial query must not be padded with zeroes and served"
         );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_tcp_response_is_rejected_instead_of_truncated() {
+        let (mut server, mut client) = connected_pair().await;
+        let oversized = vec![0u8; usize::from(u16::MAX) + 1];
+        let error = write_tcp_response(&mut server, &oversized)
+            .await
+            .expect_err("oversized response is rejected");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        drop(server);
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), client.read(&mut byte))
+            .await
+            .expect("read resolves")
+            .expect("read result");
+        assert_eq!(read, 0, "no truncated frame is written");
     }
 
     #[tokio::test]

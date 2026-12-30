@@ -81,9 +81,13 @@ pub async fn serve_tcp(
                     continue;
                 };
                 crate::dns::remember_answers(&engine, query, &response);
-                let mut framed = Vec::with_capacity(2 + response.len());
-                framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
-                framed.extend_from_slice(&response);
+                let Some(framed) = frame_response(&response) else {
+                    engine.log_error(&format!(
+                        "DNS TCP response of {} bytes exceeds the 65535-byte limit",
+                        response.len()
+                    ));
+                    continue;
+                };
                 engine.traffic().record(context.uid, 0, framed.len() as i64);
                 events.push_command(Event::Write(flow, framed, None));
             }
@@ -94,4 +98,27 @@ pub async fn serve_tcp(
         }
     }
     events.push_command(Event::CloseWrite(flow));
+}
+
+fn frame_response(response: &[u8]) -> Option<Vec<u8>> {
+    let length = u16::try_from(response.len()).ok()?;
+    let mut framed = Vec::with_capacity(2 + response.len());
+    framed.extend_from_slice(&length.to_be_bytes());
+    framed.extend_from_slice(response);
+    Some(framed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame_response;
+
+    #[test]
+    fn responses_over_the_frame_limit_are_not_truncated() {
+        assert_eq!(
+            frame_response(&[1, 2, 3]).expect("frame"),
+            vec![0, 3, 1, 2, 3]
+        );
+        assert!(frame_response(&vec![0u8; usize::from(u16::MAX)]).is_some());
+        assert!(frame_response(&vec![0u8; usize::from(u16::MAX) + 1]).is_none());
+    }
 }

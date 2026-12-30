@@ -34,8 +34,15 @@ fn names_are_lowered_and_stripped_of_one_dot() {
     assert_eq!(entry.cname, "example.com");
     let entry = classify(&targets(&["Example.COM.."])).expect("entry");
     assert_eq!(entry.cname, "example.com.");
-    let entry = classify(&targets(&["not a host?"])).expect("entry");
-    assert_eq!(entry.cname, "not a host?");
+}
+
+#[test]
+fn invalid_hostname_targets_are_skipped() {
+    assert!(classify(&targets(&["not a host?"])).is_none());
+    assert!(classify(&targets(&["例子.example"])).is_none());
+    assert!(classify(&targets(&["bad..host"])).is_none());
+    let entry = classify(&targets(&["not a host?", "good.example"])).expect("entry");
+    assert_eq!(entry.cname, "good.example");
 }
 
 #[test]

@@ -14,8 +14,8 @@ pub fn validate_provider(protocol: &str, server: &str, url: &str) -> Result<Prot
 
 fn validate_host_port(protocol: Protocol, server: &str) -> Result<(), String> {
     let name = protocol.name();
-    let host = match split_host_port(server) {
-        Ok((host, _port)) => host,
+    let (host, port) = match split_host_port(server) {
+        Ok(parts) => parts,
         Err(err) => {
             return Err(format!(
                 "invalid {name} endpoint {}: {err}",
@@ -23,13 +23,47 @@ fn validate_host_port(protocol: Protocol, server: &str) -> Result<(), String> {
             ))
         }
     };
+    if !valid_port(port) {
+        return Err(format!(
+            "invalid {name} endpoint {}: port must be a number between 1 and 65535",
+            go_quote(server)
+        ));
+    }
     if host.is_empty() || (host.contains(':') && parse_ip(host).is_none()) {
         return Err(format!(
             "invalid {name} endpoint {}: host is not a valid IP literal",
             go_quote(server)
         ));
     }
+    if parse_ip(host).is_none() && !valid_hostname(host) {
+        return Err(format!(
+            "invalid {name} endpoint {}: host is not a valid hostname",
+            go_quote(server)
+        ));
+    }
     Ok(())
+}
+
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port
+            .parse::<u32>()
+            .is_ok_and(|value| (1..=65535).contains(&value))
+}
+
+pub(crate) fn valid_hostname(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+    })
 }
 
 fn validate_doh(url: &str) -> Result<(), String> {
@@ -91,24 +125,32 @@ fn split_scheme(text: &str) -> Option<(String, &str)> {
 }
 
 fn valid_authority_port(authority: &str) -> bool {
-    let port = if let Some(rest) = authority.strip_prefix('[') {
+    if let Some(rest) = authority.strip_prefix('[') {
         let Some(close) = rest.find(']') else {
             return false;
         };
+        if rest[..close].parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
         match &rest[close + 1..] {
-            "" => return true,
+            "" => true,
             after => match after.strip_prefix(':') {
-                Some(port) => port,
-                None => return false,
+                Some(port) => port.is_empty() || valid_port(port),
+                None => false,
             },
         }
     } else {
         match authority.rfind(':') {
-            Some(index) => &authority[index + 1..],
-            None => return true,
+            Some(index) => {
+                let host = &authority[..index];
+                let port = &authority[index + 1..];
+                !host.is_empty()
+                    && !host.contains(':')
+                    && (port.is_empty() || valid_port(port))
+            }
+            None => !authority.is_empty(),
         }
-    };
-    port.bytes().all(|byte| byte.is_ascii_digit())
+    }
 }
 
 #[cfg(test)]

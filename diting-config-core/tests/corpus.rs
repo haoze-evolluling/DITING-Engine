@@ -116,7 +116,7 @@ fn providers_match_the_old_validation() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 21);
+    assert_eq!(checked, 24);
 }
 
 #[test]
