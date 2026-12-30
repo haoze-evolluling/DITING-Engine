@@ -77,8 +77,7 @@ impl DotClient {
         query: &[u8],
     ) -> Result<Vec<u8>, String> {
         self.ensure_cleanup();
-        let target = dialer.resolve(host, port).await?;
-        let key = target.to_string();
+        let key = pool_key(host, port);
 
         if let Some((id, mut stream)) = self.take(&key) {
             let probe = Duration::from_nanos(TUNING.dot_probe_timeout_ns.max(1) as u64);
@@ -243,6 +242,16 @@ fn cleanup_interval() -> Duration {
     Duration::from_millis((idle_ms / 2).max(1) as u64)
 }
 
+fn pool_key(host: &str, port: &str) -> String {
+    let host = host
+        .trim()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
+    format!("{host}:{port}")
+}
+
 fn retryable_transport(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -319,6 +328,21 @@ mod tests {
     }
 
     #[test]
+    fn pool_keys_are_scoped_to_the_tls_target_host_and_port() {
+        assert_ne!(
+            pool_key("a.example", "853"),
+            pool_key("b.example", "853"),
+            "hosts sharing an address must not share pooled TLS sessions"
+        );
+        assert_ne!(pool_key("a.example", "853"), pool_key("a.example", "8853"));
+        assert_eq!(
+            pool_key("DNS.Example.", "853"),
+            pool_key("dns.example", "853")
+        );
+        assert_eq!(pool_key("[::1]", "853"), pool_key("::1", "853"));
+    }
+
+    #[test]
     fn purge_expired_clears_idle_metadata_past_the_timeout() {
         let shared = Shared {
             pool: DotPool::new(),
@@ -327,6 +351,106 @@ mod tests {
         assert!(shared.pool.release("dns:853", 1, 0));
         shared.purge_expired(TUNING.dot_idle_timeout_ms + 1);
         assert_eq!(shared.pool.len("dns:853"), 0);
+    }
+
+    #[tokio::test]
+    async fn queries_reuse_pooled_connections_under_the_host_key() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use rustls::pki_types::CertificateDer;
+
+        let now = crate::resolver::now_ms() / 1000;
+        let authority = diting_cert_core::ca::CertAuthority::generate(now)
+            .expect("mint a CA")
+            .authority;
+        let issued = authority.issue("127.0.0.1", now).expect("issue leaf");
+        let chain =
+            rustls_pemfile::certs(&mut std::io::BufReader::new(issued.chain_pem.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse chain");
+        let key =
+            rustls_pemfile::private_key(&mut std::io::BufReader::new(issued.key_pem.as_bytes()))
+                .expect("parse key")
+                .expect("key");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(authority.ca_der().to_vec()))
+            .expect("trust CA");
+        let client = DotClient::new(&crate::resolver::UpstreamTrust::from_roots(roots));
+
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .expect("server cert");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port().to_string();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepts);
+        let server = tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    loop {
+                        let mut header = [0u8; 2];
+                        if stream.read_exact(&mut header).await.is_err() {
+                            return;
+                        }
+                        let length = u16::from_be_bytes(header) as usize;
+                        let mut query = vec![0u8; length];
+                        if stream.read_exact(&mut query).await.is_err() {
+                            return;
+                        }
+                        let Some(framed) = encode_length_prefixed(&query) else {
+                            return;
+                        };
+                        if stream.write_all(&framed).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dialer = Dialer::new(
+            Arc::new(crate::resolver::bootstrap::Bootstrap::new(Arc::new(
+                crate::logs::DiscardBootstrapSink,
+            ))),
+            crate::protect::ProtectorHandle::new(),
+        );
+        let query = b"dot-query-payload";
+        assert_eq!(
+            client
+                .query(&dialer, "127.0.0.1", &port, query)
+                .await
+                .expect("first query"),
+            query
+        );
+        assert_eq!(
+            client
+                .query(&dialer, "127.0.0.1", &port, query)
+                .await
+                .expect("second query"),
+            query
+        );
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "the second query reuses the pooled connection"
+        );
+        assert_eq!(client.idle(&pool_key("127.0.0.1", &port)), 1);
+        client.close_all();
+        server.abort();
     }
 
     #[tokio::test]

@@ -30,15 +30,12 @@ pub struct UpstreamTls {
 
 impl UpstreamTls {
     pub fn new(trust: &UpstreamTrust) -> UpstreamTls {
-        let mut config = ClientConfig::builder_with_provider(trust.provider())
-            .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
-            .expect("the ring provider supports TLS 1.2 and 1.3")
-            .with_root_certificates(trust.roots().clone())
-            .with_client_cert_resolver(Arc::new(NoClientCertificate {
-                requested: Arc::new(AtomicBool::new(false)),
-            }));
+        let mut config = (*trust.client_config(&[])).clone();
         config.alpn_protocols = Vec::new();
         config.resumption = rustls::client::Resumption::in_memory_sessions(256);
+        config.client_auth_cert_resolver = Arc::new(NoClientCertificate {
+            requested: Arc::new(AtomicBool::new(false)),
+        });
         let config = Arc::new(config);
         let mut configs = HashMap::new();
         configs.insert(Vec::new(), Arc::clone(&config));
@@ -178,6 +175,72 @@ mod tests {
     fn the_upstream_config_offers_no_alpn() {
         let tls = UpstreamTls::new(&UpstreamTrust::from_roots(rustls::RootCertStore::empty()));
         assert!(tls.config().alpn_protocols.is_empty());
+    }
+
+    async fn handshake(
+        trust: &UpstreamTrust,
+        host: &str,
+        server_config: Arc<rustls::ServerConfig>,
+    ) -> Result<UpstreamFacts, String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("addr");
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let _ = acceptor.accept(stream).await;
+        });
+        let tcp = TcpStream::connect(address).await.expect("connect");
+        let result = UpstreamTls::new(trust).connect(host, tcp).await;
+        server.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn upstream_tls_applies_configured_certificate_pins() {
+        let now = super::super::now_ms() / 1000;
+        let authority = CertAuthority::generate(now).expect("mint a CA").authority;
+        let issued = authority.issue("pinned.test", now).expect("issue leaf");
+        let chain =
+            rustls_pemfile::certs(&mut std::io::BufReader::new(issued.chain_pem.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .expect("parse chain");
+        let key =
+            rustls_pemfile::private_key(&mut std::io::BufReader::new(issued.key_pem.as_bytes()))
+                .expect("parse key")
+                .expect("key");
+        let pin = diting_engine_core::resolver::pin::certificate_pin(chain[0].as_ref())
+            .expect("leaf pin");
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(chain.last().expect("chain").clone())
+            .expect("trust the CA");
+        let base = UpstreamTrust::from_roots(roots);
+        let matching = base.with_pin_hashes([("pinned.test", pin)]);
+        let mismatched = base.with_pin_hashes([("pinned.test", [0u8; 32])]);
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("server cert"),
+        );
+
+        assert!(
+            handshake(&matching, "pinned.test", Arc::clone(&server_config))
+                .await
+                .is_ok(),
+            "a matching pin must allow the handshake"
+        );
+        let error = handshake(&mismatched, "pinned.test", server_config)
+            .await
+            .err()
+            .expect("a mismatched pin must fail the handshake");
+        assert!(error.contains("certificate pin mismatch"), "{error}");
     }
 
     #[test]

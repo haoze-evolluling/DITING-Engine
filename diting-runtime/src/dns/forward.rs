@@ -605,6 +605,103 @@ mod tests {
     }
 
     #[test]
+    fn a_duplicate_chain_target_does_not_hide_a_blocked_target() {
+        let engine = Arc::new(Engine::new());
+        engine.set_filter_dns(true);
+        let error = engine
+            .apply_rule_snapshot(r#"{"filterEnabled":true,"globalBlock":["tracker.example"]}"#);
+        assert!(error.is_empty(), "{error}");
+        let targets = [
+            ChainTarget {
+                domain: "dup.example".to_string(),
+                kind: diting_dns_wire::ChainKind::Cname,
+            },
+            ChainTarget {
+                domain: "dup.example".to_string(),
+                kind: diting_dns_wire::ChainKind::Cname,
+            },
+            ChainTarget {
+                domain: "tracker.example".to_string(),
+                kind: diting_dns_wire::ChainKind::Cname,
+            },
+        ];
+        assert_eq!(
+            blocked_chain(
+                &engine,
+                &["allowed.example".to_string()],
+                &targets,
+                1,
+                "app",
+            )
+            .as_deref(),
+            Some("tracker.example")
+        );
+        assert_eq!(
+            evaluate_cached(
+                &engine,
+                &["allowed.example".to_string()],
+                false,
+                &targets,
+                &[],
+                1,
+                "app",
+            )
+            .as_deref(),
+            Some("tracker.example"),
+            "the cache hit path must judge targets after duplicates too"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_cname_in_a_response_does_not_hide_a_blocked_target() {
+        let engine = Arc::new(Engine::new());
+        engine.set_filter_dns(true);
+        let error = engine
+            .apply_rule_snapshot(r#"{"filterEnabled":true,"globalBlock":["tracker.example"]}"#);
+        assert!(error.is_empty(), "{error}");
+        let query = MessageBuilder::query("allowed.example", TYPE_A, CLASS_IN)
+            .finish()
+            .expect("query");
+        let response = MessageBuilder::reply_to(&query)
+            .expect("reply")
+            .push_answer(ResourceRecord::new(
+                "allowed.example",
+                diting_dns_wire::TYPE_CNAME,
+                CLASS_IN,
+                60,
+                RData::Cname("dup.example".to_string()),
+            ))
+            .push_answer(ResourceRecord::new(
+                "allowed.example",
+                diting_dns_wire::TYPE_CNAME,
+                CLASS_IN,
+                60,
+                RData::Cname("dup.example".to_string()),
+            ))
+            .push_answer(ResourceRecord::new(
+                "dup.example",
+                diting_dns_wire::TYPE_CNAME,
+                CLASS_IN,
+                60,
+                RData::Cname("tracker.example".to_string()),
+            ))
+            .finish()
+            .expect("wire");
+        assert_eq!(
+            blocked_response_reason(
+                &engine,
+                &["allowed.example".to_string()],
+                &response,
+                &[],
+                TYPE_A,
+                "app",
+            )
+            .as_deref(),
+            Some("tracker.example")
+        );
+    }
+
+    #[test]
     fn an_https_target_blocked_by_policy_is_detected() {
         let engine = Arc::new(Engine::new());
         engine.set_filter_dns(true);

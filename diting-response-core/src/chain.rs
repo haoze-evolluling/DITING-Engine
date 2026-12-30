@@ -33,7 +33,7 @@ pub fn plan_strs<'a>(names: impl IntoIterator<Item = &'a str>, max_depth: usize)
         };
         if seen.contains(&name) {
             cycle = true;
-            break;
+            continue;
         }
         if targets.len() >= depth {
             truncated = true;
@@ -86,6 +86,17 @@ mod tests {
         let plan = plan(&names(&["a.example", "b.example", "a.example"]), 8);
         assert_eq!(plan.targets, vec!["a.example", "b.example"]);
         assert!(plan.cycle);
+    }
+
+    #[test]
+    fn duplicates_do_not_hide_later_targets() {
+        let plan = plan(
+            &names(&["dup.example", "dup.example", "blocked.example"]),
+            8,
+        );
+        assert_eq!(plan.targets, vec!["dup.example", "blocked.example"]);
+        assert!(plan.cycle);
+        assert!(!plan.truncated);
     }
 
     #[test]
