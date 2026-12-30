@@ -10,7 +10,7 @@ use futures_util::StreamExt;
 use http::header::{HeaderMap, ACCEPT_ENCODING, CONTENT_ENCODING};
 use http::Response;
 use http_body_util::{BodyExt, StreamBody};
-use hyper::body::{Frame, Incoming};
+use hyper::body::{Body as HttpBody, Frame};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader, ReadBuf};
 use tokio_util::io::{ReaderStream, StreamReader};
 
@@ -93,15 +93,20 @@ fn response_encoding(headers: &HeaderMap) -> BodyEncoding {
     }
 }
 
-pub fn passthrough(upstream: Response<Incoming>) -> Response<ResponseBody> {
+pub fn passthrough<B>(upstream: Response<B>) -> Response<ResponseBody>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
     let (parts, body) = upstream.into_parts();
     Response::from_parts(parts, passthrough_body(body))
 }
 
-pub fn passthrough_limited(
-    upstream: Response<Incoming>,
-    max_bytes: usize,
-) -> Response<ResponseBody> {
+pub fn passthrough_limited<B>(upstream: Response<B>, max_bytes: usize) -> Response<ResponseBody>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
     let (parts, body) = upstream.into_parts();
     let body = limited_response_body(
         passthrough_body(body),
@@ -111,21 +116,33 @@ pub fn passthrough_limited(
     Response::from_parts(parts, body)
 }
 
-fn passthrough_body(body: Incoming) -> ResponseBody {
-    body.map_err(|error| -> BoxError { Box::new(error) })
+fn passthrough_body<B>(body: B) -> ResponseBody
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
+    body.map_err(|error| -> BoxError { error.into() })
         .boxed_unsync()
 }
 
-pub async fn inject_html(upstream: Response<Incoming>, link: &str) -> Response<ResponseBody> {
+pub async fn inject_html<B>(upstream: Response<B>, link: &str) -> Response<ResponseBody>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
     inject_html_limited(upstream, link, InjectLimits::unbounded(), None).await
 }
 
-pub async fn inject_html_limited(
-    upstream: Response<Incoming>,
+pub async fn inject_html_limited<B>(
+    upstream: Response<B>,
     link: &str,
     limits: InjectLimits,
     permit: Option<TransformPermit>,
-) -> Response<ResponseBody> {
+) -> Response<ResponseBody>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
     let (mut parts, body) = upstream.into_parts();
     let encoding = response_encoding(&parts.headers);
 
@@ -146,6 +163,9 @@ pub async fn inject_html_limited(
         BodyEncoding::Deflate => {
             match deflate_reader(body_reader(body, limits.max_raw_bytes)).await {
                 Ok(reader) => reader,
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+                    return crate::mitm::local::gateway_timeout("upstream response timeout")
+                }
                 Err(error) => {
                     return crate::mitm::local::bad_gateway(&format!(
                         "response body read failed: {error}"
@@ -217,12 +237,24 @@ impl hyper::body::Body for PermitBody {
     }
 }
 
-fn body_reader(
-    body: Incoming,
+fn body_reader<B>(
+    body: B,
     max_raw_bytes: usize,
-) -> StreamReader<impl futures_util::Stream<Item = io::Result<Bytes>>, Bytes> {
+) -> StreamReader<impl futures_util::Stream<Item = io::Result<Bytes>>, Bytes>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<BoxError>,
+{
     let stream = BodyExt::into_data_stream(body)
-        .map(|item| item.map_err(io::Error::other))
+        .map(|item| {
+            item.map_err(|error| {
+                let error: BoxError = error.into();
+                match error.downcast::<io::Error>() {
+                    Ok(io_error) => *io_error,
+                    Err(error) => io::Error::other(error),
+                }
+            })
+        })
         .scan(0usize, move |total, item| {
             let result = match item {
                 Ok(bytes) => {

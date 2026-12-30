@@ -28,6 +28,8 @@ pub use trust::UpstreamTrust;
 
 pub const NO_PROVIDER: &str = "no usable DNS provider";
 
+const MAX_STATS_KEYS: usize = 512;
+
 #[derive(Default)]
 pub struct StatsStore {
     map: Mutex<HashMap<String, Arc<ProviderStats>>>,
@@ -36,10 +38,19 @@ pub struct StatsStore {
 impl StatsStore {
     pub fn get(&self, key: &str) -> Arc<ProviderStats> {
         let mut map = self.lock();
+        if !map.contains_key(key) && map.len() >= MAX_STATS_KEYS {
+            if let Some(oldest) = map.keys().next().cloned() {
+                map.remove(&oldest);
+            }
+        }
         Arc::clone(
             map.entry(key.to_string())
                 .or_insert_with(|| Arc::new(ProviderStats::new())),
         )
+    }
+
+    fn retain(&self, active: &HashSet<String>) {
+        self.lock().retain(|key, _| active.contains(key));
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<ProviderStats>>> {
@@ -110,12 +121,17 @@ impl Resolver {
 
         let mut skipped = config.skipped.clone();
         let mut providers = Vec::new();
+        let mut active_stats = HashSet::new();
         for provider in &config.providers {
             match build_provider(provider, &deps.stats) {
-                Ok(built) => providers.push(built),
+                Ok(built) => {
+                    active_stats.insert(provider_stats_key(provider));
+                    providers.push(built);
+                }
                 Err(reason) => skipped.push(reason),
             }
         }
+        deps.stats.retain(&active_stats);
 
         let trust =
             if providers.iter().any(|provider| provider.pin.is_some()) {
@@ -226,8 +242,8 @@ impl Resolver {
     }
 }
 
-fn build_provider(provider: &ConfigProvider, stats: &StatsStore) -> Result<Provider, String> {
-    let key = if provider.id.is_empty() {
+fn provider_stats_key(provider: &ConfigProvider) -> String {
+    if provider.id.is_empty() {
         format!(
             "{}:{}:{}",
             provider.protocol.name(),
@@ -236,8 +252,11 @@ fn build_provider(provider: &ConfigProvider, stats: &StatsStore) -> Result<Provi
         )
     } else {
         provider.id.clone()
-    };
-    let stats = stats.get(&key);
+    }
+}
+
+fn build_provider(provider: &ConfigProvider, stats: &StatsStore) -> Result<Provider, String> {
+    let key = provider_stats_key(provider);
     let pin = if provider.pin.trim().is_empty() {
         None
     } else {
@@ -277,7 +296,7 @@ fn build_provider(provider: &ConfigProvider, stats: &StatsStore) -> Result<Provi
         doh_uri,
         pin,
         weight: provider.weight,
-        stats,
+        stats: stats.get(&key),
     })
 }
 

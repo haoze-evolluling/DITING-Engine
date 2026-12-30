@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::health::{
@@ -8,6 +8,8 @@ use crate::health::{
 };
 
 pub const CACHE_TTL_NS: i64 = 60_000_000_000;
+pub const MAX_HEALTH_ENTRIES: usize = 1024;
+pub const MAX_CACHE_ENTRIES: usize = 4096;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Plan {
@@ -126,27 +128,59 @@ impl BootstrapKernel {
     }
 
     pub fn cache_get(&self, host: &str, now_ns: i64) -> Option<String> {
-        let state = self.read();
-        let entry = state.cache.get(host)?;
-        if now_ns > entry.expires_ns {
-            return None;
+        {
+            let state = self.read();
+            let entry = state.cache.get(host)?;
+            if now_ns <= entry.expires_ns {
+                return Some(entry.ip.clone());
+            }
         }
-        Some(entry.ip.clone())
+        let mut state = self.write();
+        if let Some(entry) = state.cache.get(host) {
+            if now_ns > entry.expires_ns {
+                state.cache.remove(host);
+            } else {
+                return Some(entry.ip.clone());
+            }
+        }
+        None
     }
 
     pub fn cache_put(&self, host: &str, ip: &str, now_ns: i64) {
         let mut state = self.write();
-        state.cache.insert(
-            host.to_string(),
-            CacheEntry {
-                ip: ip.to_string(),
-                expires_ns: now_ns.saturating_add(CACHE_TTL_NS),
-            },
-        );
+        let entry = CacheEntry {
+            ip: ip.to_string(),
+            expires_ns: now_ns.saturating_add(CACHE_TTL_NS),
+        };
+        if state.cache.contains_key(host) {
+            state.cache.insert(host.to_string(), entry);
+            return;
+        }
+        if state.cache.len() >= MAX_CACHE_ENTRIES {
+            state.cache.retain(|_, cached| now_ns <= cached.expires_ns);
+        }
+        if state.cache.len() >= MAX_CACHE_ENTRIES {
+            let oldest = state
+                .cache
+                .iter()
+                .min_by_key(|(_, cached)| cached.expires_ns)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                state.cache.remove(&oldest);
+            }
+        }
+        state.cache.insert(host.to_string(), entry);
     }
 
     pub fn clear_cache(&self) {
         self.write().cache.clear();
+    }
+
+    pub fn retain_health(&self, active_ids: &[String]) {
+        let active: HashSet<&str> = active_ids.iter().map(String::as_str).collect();
+        self.write()
+            .health
+            .retain(|id, _| active.contains(id.as_str()));
     }
 
     pub fn reset(&self) {
@@ -171,6 +205,16 @@ impl BootstrapKernel {
 }
 
 fn health_for<'a>(state: &'a mut State, id: &str, now_ns: i64) -> &'a mut Health {
+    if !state.health.contains_key(id) && state.health.len() >= MAX_HEALTH_ENTRIES {
+        let oldest = state
+            .health
+            .iter()
+            .min_by_key(|(_, health)| health.last_updated_ns())
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            state.health.remove(&oldest);
+        }
+    }
     state
         .health
         .entry(id.to_string())

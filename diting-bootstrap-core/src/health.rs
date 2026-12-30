@@ -161,6 +161,10 @@ impl Health {
             last_updated_ns: self.last_updated_ns,
         }
     }
+
+    pub(crate) fn last_updated_ns(&self) -> i64 {
+        self.last_updated_ns
+    }
 }
 
 #[cfg(test)]

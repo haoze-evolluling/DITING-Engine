@@ -132,3 +132,73 @@ fn score_reads_the_same_state_that_plan_uses() {
     assert!(score.weight > 1.0);
     assert_eq!(score.sample_count, 5.0);
 }
+
+#[test]
+fn health_entries_are_bounded_and_evict_the_oldest() {
+    let kernel = BootstrapKernel::new();
+    for index in 0..MAX_HEALTH_ENTRIES + 8 {
+        kernel.record_result(&format!("provider-{index}"), true, 10, T0 + index as i64);
+    }
+    assert_eq!(kernel.health_count() as usize, MAX_HEALTH_ENTRIES);
+    assert_eq!(
+        kernel
+            .score("provider-0", 1.0, T0 + MAX_HEALTH_ENTRIES as i64)
+            .sample_count,
+        0.0,
+        "the oldest entry was evicted and starts fresh"
+    );
+    assert_eq!(kernel.health_count() as usize, MAX_HEALTH_ENTRIES);
+}
+
+#[test]
+fn expired_cache_entries_are_removed_when_read() {
+    let kernel = BootstrapKernel::new();
+    kernel.cache_put("example.com", "93.184.216.34", T0);
+    assert_eq!(kernel.read().cache.len(), 1);
+    assert_eq!(kernel.cache_get("example.com", T0 + CACHE_TTL_NS + 1), None);
+    assert_eq!(kernel.read().cache.len(), 0);
+}
+
+#[test]
+fn cache_entries_are_bounded_and_evict_expired_or_oldest() {
+    let kernel = BootstrapKernel::new();
+    for index in 0..MAX_CACHE_ENTRIES {
+        kernel.cache_put(
+            &format!("host-{index}.example"),
+            "192.0.2.1",
+            T0 + index as i64,
+        );
+    }
+    assert_eq!(kernel.read().cache.len(), MAX_CACHE_ENTRIES);
+    kernel.cache_put("extra.example", "192.0.2.2", T0 + MAX_CACHE_ENTRIES as i64);
+    assert_eq!(kernel.read().cache.len(), MAX_CACHE_ENTRIES);
+    assert_eq!(
+        kernel.cache_get("host-0.example", T0 + MAX_CACHE_ENTRIES as i64),
+        None,
+        "the oldest expiry was evicted"
+    );
+    assert!(kernel
+        .cache_get("extra.example", T0 + MAX_CACHE_ENTRIES as i64)
+        .is_some());
+
+    let expired = BootstrapKernel::new();
+    for index in 0..MAX_CACHE_ENTRIES {
+        expired.cache_put(&format!("old-{index}.example"), "192.0.2.1", T0);
+    }
+    expired.cache_put("fresh.example", "192.0.2.2", T0 + CACHE_TTL_NS + 1);
+    assert_eq!(expired.read().cache.len(), 1);
+    assert!(expired
+        .cache_get("fresh.example", T0 + CACHE_TTL_NS + 1)
+        .is_some());
+}
+
+#[test]
+fn retain_health_drops_ids_that_are_no_longer_configured() {
+    let kernel = BootstrapKernel::new();
+    kernel.record_result("kept", true, 10, T0);
+    kernel.record_result("removed", true, 10, T0);
+    kernel.retain_health(&["kept".to_string()]);
+    assert_eq!(kernel.health_count(), 1);
+    assert!(kernel.score("kept", 1.0, T0).sample_count > 0.0);
+    assert_eq!(kernel.score("removed", 1.0, T0).sample_count, 0.0);
+}

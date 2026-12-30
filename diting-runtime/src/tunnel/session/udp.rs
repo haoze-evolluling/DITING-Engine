@@ -48,6 +48,13 @@ pub(super) fn dispatch_udp(
                 .traffic()
                 .record(context.uid, datagram.payload.len() as i64, 0);
             let Ok(permit) = dns_permits.clone().try_acquire_owned() else {
+                let dropped = counters.dns_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped == 1 || dropped.is_power_of_two() {
+                    engine.log_error(&format!(
+                        "[FullTunnel] UDP DNS query dropped: {} in-flight queries reached ({dropped} dropped)",
+                        super::MAX_DNS_INFLIGHT
+                    ));
+                }
                 return;
             };
             let task_events = Arc::clone(events);

@@ -15,6 +15,7 @@ pub struct TunnelCounters {
     pub short_writes: AtomicU64,
     pub upload_backpressure: AtomicU64,
     pub udp_replies_dropped: AtomicU64,
+    pub dns_dropped: AtomicU64,
     pub command_dropped: AtomicU64,
     pub command_aborts: AtomicU64,
 }
@@ -49,6 +50,7 @@ impl TunnelCounters {
             "shortWrites": TunnelCounters::get(&self.short_writes),
             "uploadBackpressure": TunnelCounters::get(&self.upload_backpressure),
             "udpRepliesDropped": TunnelCounters::get(&self.udp_replies_dropped),
+            "dnsDropped": TunnelCounters::get(&self.dns_dropped),
             "commandDropped": TunnelCounters::get(&self.command_dropped),
             "commandAborts": TunnelCounters::get(&self.command_aborts),
             "stackTcpAccepted": stack.tcp_accepted,

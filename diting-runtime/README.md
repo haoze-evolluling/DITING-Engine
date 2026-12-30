@@ -128,6 +128,8 @@ unchanged. `MitmSettings::set_limits` accepts the same struct directly and
 | `requestHeaderTimeoutMs` | `30000` | HTTP/1.1 request header read timeout. |
 | `tlsHandshakeTimeoutMs` | `15000` | Upstream and client TLS handshake timeout. |
 | `upstreamConnectTimeoutMs` | `15000` | Upstream TCP dial timeout. |
+| `upstreamResponseHeaderTimeoutMs` | `30000` | Upstream response header wait timeout; exceeding it answers `504`. |
+| `upstreamResponseBodyIdleTimeoutMs` | `30000` | Idle timeout between upstream response body frames; a stalled body closes the response. |
 | `sessionIdleTimeoutMs` | `30000` | Idle session timeout. |
 | `maxRequestBodyBytes` | `67108864` | Request body cap; larger requests get `413`. |
 | `maxResponseBodyBytes` | `67108864` | Response body cap; declared-oversize responses get `502` and streamed bodies fail once the limit is crossed. |

@@ -25,7 +25,7 @@ use crate::mitm::http::{
     ResponseBody,
 };
 use crate::mitm::inject;
-use crate::mitm::limits::LimitedBody;
+use crate::mitm::limits::{idle_timeout_response_body, LimitedBody};
 use crate::mitm::local;
 use crate::mitm::settings::{MitmSettings, SettingsSnapshot};
 use crate::outbound::Route;
@@ -47,6 +47,7 @@ pub struct Dialed {
 #[derive(Debug)]
 pub enum DialError {
     Refused(&'static str),
+    Timeout(&'static str),
     Other(String),
 }
 
@@ -162,6 +163,8 @@ pub struct Session {
     shutdown: watch::Sender<bool>,
     idle_timeout: Duration,
     request_header_timeout: Duration,
+    upstream_response_header_timeout: Duration,
+    upstream_response_body_idle_timeout: Duration,
     activity: Arc<Activity>,
 }
 
@@ -194,6 +197,8 @@ impl Session {
             shutdown,
             idle_timeout: limits.session_idle_timeout(),
             request_header_timeout: limits.request_header_timeout(),
+            upstream_response_header_timeout: limits.upstream_response_header_timeout(),
+            upstream_response_body_idle_timeout: limits.upstream_response_body_idle_timeout(),
             activity: Arc::new(Activity::default()),
         })
     }
@@ -426,19 +431,25 @@ impl Session {
         }
         if let Some(ready) = self.take_ready(http1) {
             let h2 = ready.h2;
-            let connection = self
-                .start(ready.stream, h2)
-                .await
-                .map_err(DialError::Other)?;
+            let connection = self.start_with_timeout(ready.stream, h2).await?;
             return Ok((self.register(connection), false));
         }
         let dialed = self.dial(http1).await?;
         let h2 = dialed.h2 && !http1;
-        let connection = self
-            .start(dialed.stream, h2)
-            .await
-            .map_err(DialError::Other)?;
+        let connection = self.start_with_timeout(dialed.stream, h2).await?;
         Ok((self.register(connection), false))
+    }
+
+    async fn start_with_timeout(&self, stream: UpstreamIo, h2: bool) -> Result<UpConn, DialError> {
+        match tokio::time::timeout(
+            self.upstream_response_header_timeout,
+            self.start(stream, h2),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(DialError::Other),
+            Err(_) => Err(DialError::Timeout("upstream handshake timeout")),
+        }
     }
 
     async fn dial(&self, http1: bool) -> Result<Dialed, DialError> {
@@ -585,6 +596,10 @@ impl Session {
                 self.record_refusal(&snapshot, &host, reason);
                 return self.sanitize(local::blocked_response());
             }
+            Err(DialError::Timeout(reason)) => {
+                self.log_with(&snapshot, &host, "error", "upstream_timeout");
+                return self.sanitize(local::gateway_timeout(reason));
+            }
             Err(DialError::Other(error)) => {
                 self.log_with(&snapshot, &host, "error", "upstream_write_failed");
                 return self.sanitize(local::bad_gateway(&error));
@@ -599,6 +614,12 @@ impl Session {
         if upstream_upgrade.is_none() {
             strip_response_hop_by_hop(response.headers_mut());
         }
+        let response = response.map(|body| {
+            let body: ResponseBody = body
+                .map_err(|error| -> BoxError { Box::new(error) })
+                .boxed_unsync();
+            idle_timeout_response_body(body, self.upstream_response_body_idle_timeout)
+        });
         let response = self
             .rewrite_response(response, &host, head_request, &snapshot)
             .await;
@@ -654,21 +675,28 @@ impl Session {
             } else {
                 request
             };
-            let outcome = match &mut connection.sender {
-                Sender::H1(sender) => sender
-                    .try_send_request(request)
-                    .await
-                    .map_err(|error| AttemptError::Try(Box::new(error))),
-                Sender::H2(sender) => match sender.ready().await {
-                    Ok(()) => sender
+            let outcome = match tokio::time::timeout(self.upstream_response_header_timeout, async {
+                match &mut connection.sender {
+                    Sender::H1(sender) => sender
                         .try_send_request(request)
                         .await
                         .map_err(|error| AttemptError::Try(Box::new(error))),
-                    Err(error) => {
-                        drop(request);
-                        Err(AttemptError::Closed(error))
-                    }
-                },
+                    Sender::H2(sender) => match sender.ready().await {
+                        Ok(()) => sender
+                            .try_send_request(request)
+                            .await
+                            .map_err(|error| AttemptError::Try(Box::new(error))),
+                        Err(error) => {
+                            drop(request);
+                            Err(AttemptError::Closed(error))
+                        }
+                    },
+                }
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(_) => return Err(DialError::Timeout("upstream response timeout")),
             };
             match outcome {
                 Ok(response) => {
@@ -780,7 +808,7 @@ impl Session {
 
     async fn rewrite_response(
         &self,
-        upstream: Response<Incoming>,
+        upstream: Response<ResponseBody>,
         host: &str,
         head_request: bool,
         snapshot: &SettingsSnapshot,
@@ -914,7 +942,7 @@ fn is_idempotent(method: &http::Method) -> bool {
     )
 }
 
-fn response_content_length(response: &Response<Incoming>) -> Option<u64> {
+fn response_content_length<B>(response: &Response<B>) -> Option<u64> {
     response
         .headers()
         .get(http::header::CONTENT_LENGTH)
@@ -922,11 +950,11 @@ fn response_content_length(response: &Response<Incoming>) -> Option<u64> {
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
-fn response_encoding_is_identity(response: &Response<Incoming>) -> bool {
+fn response_encoding_is_identity<B>(response: &Response<B>) -> bool {
     inject::encoding_is_identity(response.headers())
 }
 
-fn is_html(response: &Response<Incoming>) -> bool {
+fn is_html<B>(response: &Response<B>) -> bool {
     response
         .headers()
         .get(http::header::CONTENT_TYPE)

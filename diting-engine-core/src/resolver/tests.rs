@@ -1,4 +1,13 @@
-use super::{build_query, random_id, validate_domain};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use super::{
+    build_query, provider_stats_key, random_id, validate_domain, Bootstrap, Resolver, ResolverDeps,
+    StatsStore, SystemDns, UpstreamTrust, MAX_STATS_KEYS,
+};
+use crate::config::DnsConfig;
+use crate::logs::DiscardBootstrapSink;
+use crate::protect::ProtectorHandle;
 
 const HEADER_LEN: usize = 12;
 
@@ -99,4 +108,59 @@ fn ascii_case_is_folded_and_idn_names_use_punycode() {
     let idn = build_query("bücher.example", 1).expect("valid IDN");
     let punycode = build_query("xn--bcher-kva.example", 1).expect("valid punycode");
     assert_eq!(&idn[2..], &punycode[2..]);
+}
+
+#[test]
+fn stats_store_retains_only_active_provider_keys() {
+    let store = StatsStore::default();
+    store.get("old").record_success(1_000, 1);
+    store.get("keep").record_success(1_000, 1);
+    let active = HashSet::from(["keep".to_string()]);
+    store.retain(&active);
+    let map = store.lock();
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key("keep"));
+}
+
+#[test]
+fn stats_store_bounds_distinct_keys() {
+    let store = StatsStore::default();
+    for index in 0..MAX_STATS_KEYS + 16 {
+        let _ = store.get(&format!("provider-{index}"));
+    }
+    assert_eq!(store.lock().len(), MAX_STATS_KEYS);
+}
+
+#[test]
+fn configured_resolver_prunes_stats_for_removed_providers() {
+    let stats = Arc::new(StatsStore::default());
+    let deps = || ResolverDeps {
+        trust: Arc::new(UpstreamTrust::empty()),
+        bootstrap: Arc::new(Bootstrap::new(Arc::new(DiscardBootstrapSink))),
+        stats: Arc::clone(&stats),
+        protector: ProtectorHandle::new(),
+        outbound: None,
+        system_dns: SystemDns::default(),
+    };
+    let first = DnsConfig::from_json(
+        r#"{"mode":"single","providers":[{"id":"first","protocol":"PLAIN","server":"1.1.1.1:53"}]}"#,
+    )
+    .expect("first config");
+    let resolver = Resolver::configured(&first, deps());
+    assert_eq!(resolver.provider_count(), 1);
+    stats.get("first").record_success(1_000, 1);
+    let second = DnsConfig::from_json(
+        r#"{"mode":"single","providers":[{"id":"second","protocol":"PLAIN","server":"8.8.8.8:53"}]}"#,
+    )
+    .expect("second config");
+    let next = Resolver::configured(&second, deps());
+    assert_eq!(next.provider_count(), 1);
+    let map = stats.lock();
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key("second"));
+    assert!(!map.contains_key("first"));
+    assert_eq!(
+        provider_stats_key(&second.providers[0]),
+        "second".to_string()
+    );
 }

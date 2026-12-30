@@ -67,11 +67,13 @@ impl Bootstrap {
                 weight: entry.weight,
             })
             .collect();
+        let active_ids: Vec<String> = ips.iter().map(|entry| entry.id.clone()).collect();
         {
             let mut state = self.write();
             state.enabled = config.enabled;
             state.ips = ips;
         }
+        self.kernel.retain_health(&active_ids);
         self.kernel.clear_cache();
     }
 
@@ -405,5 +407,18 @@ mod tests {
             .kernel
             .cache_get("dns.example", now_ns())
             .is_none());
+    }
+
+    #[test]
+    fn a_config_change_prunes_health_for_removed_providers() {
+        let bootstrap = Bootstrap::new(Arc::new(Recorder::default()));
+        bootstrap.update(&config(true, &[("a", "192.0.2.1"), ("b", "192.0.2.2")]));
+        bootstrap.kernel.record_result("a", true, 10, now_ns());
+        bootstrap.kernel.record_result("b", true, 10, now_ns());
+        assert_eq!(bootstrap.kernel.health_count(), 2);
+        bootstrap.update(&config(true, &[("a", "192.0.2.1")]));
+        assert_eq!(bootstrap.kernel.health_count(), 1);
+        assert!(bootstrap.kernel.score("a", 1.0, now_ns()).sample_count > 0.0);
+        assert_eq!(bootstrap.kernel.score("b", 1.0, now_ns()).sample_count, 0.0);
     }
 }

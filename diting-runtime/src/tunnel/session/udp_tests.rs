@@ -10,6 +10,14 @@ fn datagram(port: u16, payload: &[u8]) -> UdpDatagram {
     }
 }
 
+fn dns_datagram(payload: &[u8]) -> UdpDatagram {
+    UdpDatagram {
+        local: "8.8.8.8:53".parse().unwrap(),
+        peer: "10.0.0.2:40000".parse().unwrap(),
+        payload: payload.to_vec(),
+    }
+}
+
 struct Harness {
     engine: Arc<Engine>,
     events: Arc<Events>,
@@ -85,6 +93,29 @@ fn a_rejected_new_relay_does_not_allocate_or_advance_generation() {
     assert_eq!(harness.counters.blocked_flows.load(Ordering::Relaxed), 1);
     assert!(harness.tasks.is_empty());
     assert!(harness.events.is_empty());
+}
+
+#[test]
+fn exhausted_dns_permits_are_counted_and_logged_without_spawning() {
+    let engine = Arc::new(Engine::new());
+    let mut harness = Harness {
+        engine,
+        events: Arc::new(Events::new(8)),
+        counters: Arc::new(TunnelCounters::default()),
+        tasks: JoinSet::new(),
+        permits: Arc::new(Semaphore::new(1)),
+        relays: UdpRelays::new(),
+        generation: 7,
+    };
+    let _held = harness
+        .permits
+        .clone()
+        .try_acquire_owned()
+        .expect("occupy the only DNS permit");
+    harness.deliver(dns_datagram(b"query"));
+    assert_eq!(harness.counters.dns_dropped.load(Ordering::Relaxed), 1);
+    assert!(harness.tasks.is_empty());
+    assert_eq!(harness.counters.blocked_flows.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -9,6 +9,7 @@ const VERSION: u32 = 1;
 const HEADER_SIZE: usize = 36;
 const NODE_SIZE: usize = 12;
 const EDGE_SIZE: usize = 12;
+const MAX_SOURCES: usize = 1_000_000;
 
 pub struct DtriReader {
     data: Vec<u8>,
@@ -95,7 +96,7 @@ impl DtriReader {
         let bloom_bytes = be_u32(&data, 24).unwrap_or(0) as usize;
         let labels_bytes = be_u32(&data, 28).unwrap_or(0) as usize;
         let sources_bytes = be_u32(&data, 32).unwrap_or(0) as usize;
-        if sources > sources_bytes / 4 {
+        if sources > MAX_SOURCES || sources > sources_bytes / 4 {
             return Err(format!("corrupted DTRI file {path}"));
         }
 
@@ -116,7 +117,7 @@ impl DtriReader {
         let source_end = source_offset
             .checked_add(sources_bytes)
             .ok_or_else(|| format!("corrupted DTRI file {path}"))?;
-        if source_end > data.len() || node_offset > data.len() {
+        if source_end > data.len() || node_offset > data.len() || source_end != data.len() {
             return Err(format!("corrupted DTRI file {path}"));
         }
 
@@ -129,10 +130,16 @@ impl DtriReader {
             let Some(next) = cursor.checked_add(4) else {
                 break;
             };
+            if next > source_end {
+                break;
+            }
             cursor = next;
             let Some(end) = cursor.checked_add(length as usize) else {
                 break;
             };
+            if end > source_end {
+                break;
+            }
             let Some(bytes) = data.get(cursor..end) else {
                 break;
             };
@@ -433,5 +440,69 @@ mod tests {
             .expect("corrupted offsets are rejected");
         let _ = std::fs::remove_file(&path);
         assert!(error.contains("corrupted DTRI file"), "{error}");
+    }
+
+    fn header_bytes(
+        nodes: u32,
+        edges: u32,
+        sources: u32,
+        bloom: u32,
+        labels: u32,
+        source_bytes: u32,
+    ) -> Vec<u8> {
+        let mut bytes = vec![0u8; HEADER_SIZE];
+        bytes[0..4].copy_from_slice(&MAGIC.to_be_bytes());
+        bytes[4..8].copy_from_slice(&VERSION.to_be_bytes());
+        bytes[8..12].copy_from_slice(&nodes.to_be_bytes());
+        bytes[12..16].copy_from_slice(&edges.to_be_bytes());
+        bytes[16..20].copy_from_slice(&sources.to_be_bytes());
+        bytes[20..24].copy_from_slice(&0u32.to_be_bytes());
+        bytes[24..28].copy_from_slice(&bloom.to_be_bytes());
+        bytes[28..32].copy_from_slice(&labels.to_be_bytes());
+        bytes[32..36].copy_from_slice(&source_bytes.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn a_huge_source_count_is_rejected_before_allocation() {
+        let path =
+            std::env::temp_dir().join(format!("diting-dtri-sources-{}.dtri", std::process::id()));
+        let bytes = header_bytes(0, 0, u32::MAX, 0, 0, 0);
+        std::fs::write(&path, &bytes).expect("write malformed DTRI");
+        let error = DtriReader::open(path.to_str().expect("path"))
+            .err()
+            .expect("huge source count is rejected");
+        let _ = std::fs::remove_file(&path);
+        assert!(error.contains("corrupted DTRI file"), "{error}");
+    }
+
+    #[test]
+    fn trailing_bytes_after_the_declared_sections_are_rejected() {
+        let path =
+            std::env::temp_dir().join(format!("diting-dtri-trailing-{}.dtri", std::process::id()));
+        let mut bytes = header_bytes(0, 0, 1, 0, 0, 4);
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(b"evil");
+        std::fs::write(&path, &bytes).expect("write malformed DTRI");
+        let error = DtriReader::open(path.to_str().expect("path"))
+            .err()
+            .expect("trailing bytes are rejected");
+        let _ = std::fs::remove_file(&path);
+        assert!(error.contains("corrupted DTRI file"), "{error}");
+    }
+
+    #[test]
+    fn source_names_stay_within_the_declared_source_region() {
+        let path = std::env::temp_dir().join(format!(
+            "diting-dtri-source-bound-{}.dtri",
+            std::process::id()
+        ));
+        let mut bytes = header_bytes(0, 0, 1, 0, 0, 4);
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        std::fs::write(&path, &bytes).expect("write truncated source region");
+        let reader = DtriReader::open(path.to_str().expect("path")).expect("header is valid");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reader.source_names.len(), 1);
+        assert!(reader.source_names[0].is_empty());
     }
 }

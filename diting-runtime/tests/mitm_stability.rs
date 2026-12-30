@@ -11,9 +11,9 @@ use diting_runtime::mitm::limits::MemoryPressure;
 use diting_runtime::tunnel::MemoryLink;
 use diting_runtime::Engine;
 use support::{
-    build_client_hello, http_get, key_for, scratch_cert_dir, tls_connect, Harness, HttpReply,
-    HyperReply, Origin, OriginMode, RecordingLog, ResponseReader, TestAuthority, TEST_APP,
-    TEST_UID,
+    build_client_hello, h2_get, h2_sender, http_get, key_for, scratch_cert_dir, tls_connect,
+    tls_connect_alpn, Harness, HttpReply, HyperReply, Origin, OriginMode, RecordingLog,
+    ResponseReader, TestAuthority, TEST_APP, TEST_UID,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -473,6 +473,165 @@ async fn slow_request_headers_time_out_and_release_the_session() {
     );
     let mitm = engine.mitm_state().session().expect("active session");
     wait_active_sessions(&mitm, 0).await;
+}
+
+#[tokio::test]
+async fn slow_upstream_response_headers_time_out_with_504_and_release_the_session() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, ca_pem) = start_mitm(&engine, &authority, "stability-upstream-header");
+    engine
+        .mitm_state()
+        .settings()
+        .set_limits_json(r#"{"upstreamResponseHeaderTimeoutMs":120,"sessionIdleTimeoutMs":10000}"#)
+        .expect("valid limits");
+    let origin = Origin::start_tls("headers.test", &authority, OriginMode::Record).await;
+    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 43017), TEST_APP);
+    let pipe = harness.client();
+    let mut client = tls_connect(pipe, &ca_pem, "headers.test")
+        .await
+        .expect("trust the MITM certificate");
+    let started = tokio::time::Instant::now();
+    client
+        .write_all(&http_get("headers.test", "/", "text/plain"))
+        .await
+        .expect("write request");
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        ResponseReader::new().read(&mut client),
+    )
+    .await
+    .expect("the upstream header timeout answers in time")
+    .expect("504 response");
+    assert_eq!(response.status, 504);
+    assert!(
+        response.body_text().contains("upstream response timeout"),
+        "{}",
+        response.body_text()
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(80),
+        "the configured upstream header budget is honored: {:?}",
+        started.elapsed()
+    );
+    drop(client);
+    let mitm = engine.mitm_state().session().expect("active session");
+    wait_active_sessions(&mitm, 0).await;
+    assert!(
+        harness.wait_handler(Duration::from_secs(2)).await,
+        "the timed out session handler exits"
+    );
+}
+
+#[tokio::test]
+async fn a_stalled_h2_upstream_times_out_with_504() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, ca_pem) = start_mitm(&engine, &authority, "stability-upstream-h2-handshake");
+    engine
+        .mitm_state()
+        .settings()
+        .set_limits_json(r#"{"upstreamResponseHeaderTimeoutMs":120,"sessionIdleTimeoutMs":10000}"#)
+        .expect("valid limits");
+    let origin =
+        Origin::start_tls_alpn("h2stall.test", &authority, OriginMode::Record, &["h2"]).await;
+    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 43019), TEST_APP);
+    let pipe = harness.client();
+    let client = tls_connect_alpn(pipe, &ca_pem, "h2stall.test", &["h2"])
+        .await
+        .expect("trust the MITM certificate with h2");
+    let mut sender = h2_sender(client).await.expect("client h2 handshake");
+    let started = tokio::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        h2_get(&mut sender, "h2stall.test", "/"),
+    )
+    .await
+    .expect("the stalled h2 handshake answers in time")
+    .expect("504 response");
+    assert_eq!(response.status, 504);
+    assert!(
+        String::from_utf8_lossy(&response.body).contains("timeout"),
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    assert!(
+        started.elapsed() >= Duration::from_millis(80),
+        "the configured upstream timeout budget is honored: {:?}",
+        started.elapsed()
+    );
+    drop(sender);
+    let mitm = engine.mitm_state().session().expect("active session");
+    wait_active_sessions(&mitm, 0).await;
+    assert!(
+        harness.wait_handler(Duration::from_secs(2)).await,
+        "the timed out h2 session handler exits"
+    );
+}
+
+#[tokio::test]
+async fn stalled_upstream_response_bodies_time_out_and_release_the_session() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, ca_pem) = start_mitm(&engine, &authority, "stability-upstream-body");
+    engine
+        .mitm_state()
+        .settings()
+        .set_limits_json(
+            r#"{"upstreamResponseBodyIdleTimeoutMs":120,"sessionIdleTimeoutMs":10000}"#,
+        )
+        .expect("valid limits");
+    let origin = Origin::start_tls(
+        "bodytimeout.test",
+        &authority,
+        OriginMode::Hyper(HyperReply::Stream {
+            content_type: "text/plain".to_string(),
+            headers: Vec::new(),
+            chunks: vec![b"first".to_vec(), b"second".to_vec()],
+            delay: Duration::from_millis(800),
+            trailers: Vec::new(),
+        }),
+    )
+    .await;
+    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 43018), TEST_APP);
+    let pipe = harness.client();
+    let mut client = tls_connect(pipe, &ca_pem, "bodytimeout.test")
+        .await
+        .expect("trust the MITM certificate");
+    client
+        .write_all(&http_get("bodytimeout.test", "/", "text/plain"))
+        .await
+        .expect("write request");
+    let started = tokio::time::Instant::now();
+    let mut raw = Vec::new();
+    let mut scratch = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(2), client.read(&mut scratch)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(read)) => raw.extend_from_slice(&scratch[..read]),
+            Ok(Err(_)) => break,
+            Err(_) => panic!("the stalled response body did not time out"),
+        }
+    }
+    let elapsed = started.elapsed();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.contains("200 OK"), "response head arrived: {text}");
+    assert!(text.contains("first"), "the first chunk arrived: {text}");
+    assert!(
+        !text.contains("second"),
+        "the delayed chunk never arrives: {text}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "the body idle timeout fires before the delayed chunk: {elapsed:?}"
+    );
+    drop(client);
+    let mitm = engine.mitm_state().session().expect("active session");
+    wait_active_sessions(&mitm, 0).await;
+    assert!(
+        harness.wait_handler(Duration::from_secs(2)).await,
+        "the timed out session handler exits"
+    );
 }
 
 #[tokio::test]

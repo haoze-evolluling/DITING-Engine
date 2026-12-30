@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -5,6 +6,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
+use http_body_util::BodyExt;
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 
 use crate::mitm::http::{BoxError, ResponseBody};
@@ -15,6 +17,8 @@ pub const DEFAULT_CLIENT_HELLO_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_REQUEST_HEADER_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS: u64 = 15_000;
+pub const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_UPSTREAM_RESPONSE_BODY_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_SESSION_IDLE_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -69,6 +73,8 @@ pub struct MitmLimits {
     pub request_header_timeout_ms: u64,
     pub tls_handshake_timeout_ms: u64,
     pub upstream_connect_timeout_ms: u64,
+    pub upstream_response_header_timeout_ms: u64,
+    pub upstream_response_body_idle_timeout_ms: u64,
     pub session_idle_timeout_ms: u64,
     pub max_request_body_bytes: usize,
     pub max_response_body_bytes: usize,
@@ -87,6 +93,8 @@ impl Default for MitmLimits {
             request_header_timeout_ms: DEFAULT_REQUEST_HEADER_TIMEOUT_MS,
             tls_handshake_timeout_ms: DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS,
             upstream_connect_timeout_ms: DEFAULT_UPSTREAM_CONNECT_TIMEOUT_MS,
+            upstream_response_header_timeout_ms: DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT_MS,
+            upstream_response_body_idle_timeout_ms: DEFAULT_UPSTREAM_RESPONSE_BODY_IDLE_TIMEOUT_MS,
             session_idle_timeout_ms: DEFAULT_SESSION_IDLE_TIMEOUT_MS,
             max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
             max_response_body_bytes: DEFAULT_MAX_RESPONSE_BODY_BYTES,
@@ -119,6 +127,14 @@ impl MitmLimits {
         Duration::from_millis(self.upstream_connect_timeout_ms)
     }
 
+    pub fn upstream_response_header_timeout(&self) -> Duration {
+        Duration::from_millis(self.upstream_response_header_timeout_ms)
+    }
+
+    pub fn upstream_response_body_idle_timeout(&self) -> Duration {
+        Duration::from_millis(self.upstream_response_body_idle_timeout_ms)
+    }
+
     pub fn session_idle_timeout(&self) -> Duration {
         Duration::from_millis(self.session_idle_timeout_ms)
     }
@@ -133,6 +149,14 @@ impl MitmLimits {
             ("requestHeaderTimeoutMs", self.request_header_timeout_ms),
             ("tlsHandshakeTimeoutMs", self.tls_handshake_timeout_ms),
             ("upstreamConnectTimeoutMs", self.upstream_connect_timeout_ms),
+            (
+                "upstreamResponseHeaderTimeoutMs",
+                self.upstream_response_header_timeout_ms,
+            ),
+            (
+                "upstreamResponseBodyIdleTimeoutMs",
+                self.upstream_response_body_idle_timeout_ms,
+            ),
             ("sessionIdleTimeoutMs", self.session_idle_timeout_ms),
         ] {
             if value == 0 {
@@ -163,6 +187,8 @@ impl MitmLimits {
             request_header_timeout_ms: Option<u64>,
             tls_handshake_timeout_ms: Option<u64>,
             upstream_connect_timeout_ms: Option<u64>,
+            upstream_response_header_timeout_ms: Option<u64>,
+            upstream_response_body_idle_timeout_ms: Option<u64>,
             session_idle_timeout_ms: Option<u64>,
             max_request_body_bytes: Option<usize>,
             max_response_body_bytes: Option<usize>,
@@ -191,6 +217,12 @@ impl MitmLimits {
         }
         if let Some(value) = raw.upstream_connect_timeout_ms {
             next.upstream_connect_timeout_ms = value;
+        }
+        if let Some(value) = raw.upstream_response_header_timeout_ms {
+            next.upstream_response_header_timeout_ms = value;
+        }
+        if let Some(value) = raw.upstream_response_body_idle_timeout_ms {
+            next.upstream_response_body_idle_timeout_ms = value;
         }
         if let Some(value) = raw.session_idle_timeout_ms {
             next.session_idle_timeout_ms = value;
@@ -385,16 +417,97 @@ pub fn limited_response_body(
     limit: usize,
     message: &'static str,
 ) -> ResponseBody {
-    use http_body_util::BodyExt;
     if limit == usize::MAX {
         return body;
     }
     LimitedBody::new(body, limit, message).boxed_unsync()
 }
 
+pub struct IdleTimeoutBody<B> {
+    inner: Pin<Box<B>>,
+    timeout: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    finished: bool,
+}
+
+impl<B> IdleTimeoutBody<B> {
+    pub fn new(inner: B, timeout: Duration) -> Self {
+        IdleTimeoutBody {
+            inner: Box::pin(inner),
+            timeout,
+            sleep: None,
+            finished: false,
+        }
+    }
+}
+
+impl<B> HttpBody for IdleTimeoutBody<B>
+where
+    B: HttpBody<Data = Bytes, Error = BoxError>,
+{
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.finished {
+            return Poll::Ready(None);
+        }
+        match this.inner.as_mut().poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                this.sleep = None;
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.finished = true;
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                this.finished = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                let timeout = this.timeout;
+                let sleep = this
+                    .sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if sleep.as_mut().poll(cx).is_ready() {
+                    this.finished = true;
+                    this.sleep = None;
+                    Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "upstream response body timeout",
+                    )))))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.as_ref().get_ref().is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.as_ref().get_ref().size_hint()
+    }
+}
+
+pub fn idle_timeout_response_body(body: ResponseBody, timeout: Duration) -> ResponseBody {
+    if timeout.is_zero() {
+        return body;
+    }
+    IdleTimeoutBody::new(body, timeout).boxed_unsync()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::Full;
 
     #[test]
     fn limits_json_updates_partially_and_rejects_invalid_values() {
@@ -406,12 +519,33 @@ mod tests {
         assert_eq!(limits.pressure, MemoryPressure::High);
         assert_eq!(limits.max_response_body_bytes, 2048);
         assert_eq!(limits.first_byte_timeout_ms, DEFAULT_FIRST_BYTE_TIMEOUT_MS);
+        assert_eq!(
+            limits.upstream_response_header_timeout_ms,
+            DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT_MS
+        );
+        assert_eq!(
+            limits.upstream_response_body_idle_timeout_ms,
+            DEFAULT_UPSTREAM_RESPONSE_BODY_IDLE_TIMEOUT_MS
+        );
 
         let before = limits.clone();
         assert!(limits.apply_json(r#"{"maxSessions":0}"#).is_err());
         assert!(limits.apply_json(r#"{"pressure":"unknown"}"#).is_err());
+        assert!(limits
+            .apply_json(r#"{"upstreamResponseHeaderTimeoutMs":0}"#)
+            .is_err());
+        assert!(limits
+            .apply_json(r#"{"upstreamResponseBodyIdleTimeoutMs":0}"#)
+            .is_err());
         assert!(limits.apply_json("{").is_err());
         assert_eq!(limits, before, "invalid payloads do not change limits");
+        limits
+            .apply_json(
+                r#"{"upstreamResponseHeaderTimeoutMs":500,"upstreamResponseBodyIdleTimeoutMs":750}"#,
+            )
+            .expect("upstream timeouts update");
+        assert_eq!(limits.upstream_response_header_timeout_ms, 500);
+        assert_eq!(limits.upstream_response_body_idle_timeout_ms, 750);
         limits
             .apply_json(r#"{"pressure":"elevated"}"#)
             .expect("pressure reset");
@@ -457,7 +591,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_limited_body_errors_once_the_budget_is_exceeded() {
-        use http_body_util::{BodyExt, Full};
         let body = Full::new(Bytes::from_static(b"0123456789"))
             .map_err(|never| -> BoxError { match never {} })
             .boxed_unsync();
@@ -468,5 +601,51 @@ mod tests {
             .expect("a frame")
             .expect_err("the budget rejects the frame");
         assert!(error.to_string().contains("too large"));
+    }
+
+    struct StalledBody {
+        first: Option<Bytes>,
+    }
+
+    impl HttpBody for StalledBody {
+        type Data = Bytes;
+        type Error = BoxError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            match self.get_mut().first.take() {
+                Some(bytes) => Poll::Ready(Some(Ok(Frame::data(bytes)))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_response_body_times_out_between_frames() {
+        let body = StalledBody {
+            first: Some(Bytes::from_static(b"first")),
+        };
+        let mut body = IdleTimeoutBody::new(body, Duration::from_millis(30));
+        let frame = body
+            .frame()
+            .await
+            .expect("the first frame arrives")
+            .expect("first frame");
+        assert_eq!(
+            frame.into_data().expect("data frame"),
+            Bytes::from_static(b"first")
+        );
+        let error = tokio::time::timeout(Duration::from_secs(1), body.frame())
+            .await
+            .expect("the idle wait is bounded")
+            .expect("an error frame")
+            .expect_err("the stalled body times out");
+        let io_error = error
+            .downcast_ref::<std::io::Error>()
+            .expect("timeout is an io error");
+        assert_eq!(io_error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(body.frame().await.is_none(), "a timed out body ends");
     }
 }
