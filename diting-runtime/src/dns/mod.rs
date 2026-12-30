@@ -16,6 +16,39 @@ pub const LOCAL_ASSET_HOST: &str = "local.pwhs.app";
 pub const APP_NAME: &str = "RootProxy";
 const DDR_HOST: &str = "_dns.resolver.arpa";
 const DDR_SUFFIX: &str = ".dns.resolver.arpa";
+const UDP_MIN_PAYLOAD: usize = 512;
+const UDP_MAX_PAYLOAD: usize = 4096;
+const FLAG_TC: u16 = 0x0200;
+
+/// Maximum UDP payload accepted for a query: the client's EDNS UDP
+/// payload size when advertised, otherwise 512, clamped to the range
+/// every UDP socket in the engine can carry.
+pub fn udp_response_limit(query: &[u8]) -> usize {
+    let advertised = diting_dns_wire::build::parse_opt(query)
+        .map(|opt| usize::from(opt.udp_size))
+        .unwrap_or(UDP_MIN_PAYLOAD);
+    advertised.clamp(UDP_MIN_PAYLOAD, UDP_MAX_PAYLOAD)
+}
+
+/// Fits a response into the client's UDP payload budget, setting TC
+/// and dropping sections when it is too large.
+pub fn fit_udp_response(query: &[u8], mut response: Vec<u8>) -> Vec<u8> {
+    let max = udp_response_limit(query);
+    if response.len() <= max {
+        return response;
+    }
+    if diting_dns_wire::build::truncate_udp(&mut response, max) && response.len() <= max {
+        return response;
+    }
+    if response.len() < 12 {
+        return response;
+    }
+    let mut header = response[..12].to_vec();
+    let flags = u16::from_be_bytes([header[2], header[3]]) | FLAG_TC;
+    header[2..4].copy_from_slice(&flags.to_be_bytes());
+    header[4..12].fill(0);
+    header
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ClientMeta {
@@ -609,5 +642,109 @@ mod tests {
             .block_on(serve_for_app(&engine, &query, "com.other"))
             .expect("a forwarded query still answers");
         assert_eq!(engine.blocked_queries(), 1, "the rule is app-scoped");
+    }
+
+    #[test]
+    fn udp_response_limit_follows_edns_with_bounds() {
+        use diting_dns_wire::build::{MessageBuilder, OptBuilder};
+        use diting_dns_wire::CLASS_IN;
+
+        let plain = crate::resolver::build_query("example.com", TYPE_A).expect("query");
+        assert_eq!(udp_response_limit(&plain), 512);
+
+        let edns = |size: u16| {
+            MessageBuilder::query("example.com", TYPE_A, CLASS_IN)
+                .with_opt(OptBuilder::new(size))
+                .finish()
+                .expect("edns query")
+        };
+        assert_eq!(udp_response_limit(&edns(1232)), 1232);
+        assert_eq!(udp_response_limit(&edns(256)), 512);
+        assert_eq!(udp_response_limit(&edns(8192)), 4096);
+    }
+
+    fn large_response(query: &[u8], with_opt: bool) -> Vec<u8> {
+        use diting_dns_wire::build::{MessageBuilder, OptBuilder, RData, ResourceRecord};
+        use diting_dns_wire::CLASS_IN;
+        use std::net::Ipv4Addr;
+
+        let mut builder = MessageBuilder::reply_to(query).expect("reply");
+        if with_opt {
+            builder = builder.with_opt(OptBuilder::new(1232));
+        }
+        for index in 0..80u8 {
+            builder = builder.push_answer(ResourceRecord::new(
+                "example.com",
+                TYPE_A,
+                CLASS_IN,
+                60,
+                RData::A(Ipv4Addr::new(10, 0, 0, index)),
+            ));
+        }
+        builder.finish().expect("response")
+    }
+
+    #[test]
+    fn oversized_udp_responses_are_truncated_and_set_tc() {
+        use diting_dns_wire::build::{MessageBuilder, OptBuilder};
+        use diting_dns_wire::CLASS_IN;
+
+        let query = crate::resolver::build_query("example.com", TYPE_A).expect("query");
+        let small = MessageBuilder::reply_to(&query)
+            .expect("reply")
+            .finish()
+            .expect("response");
+        assert_eq!(fit_udp_response(&query, small.clone()), small);
+
+        let response = large_response(&query, false);
+        assert!(response.len() > 512);
+        let fitted = fit_udp_response(&query, response);
+        assert!(fitted.len() <= 512);
+        assert_eq!(
+            u16::from_be_bytes([fitted[2], fitted[3]]) & FLAG_TC,
+            FLAG_TC
+        );
+        assert_eq!(
+            u16::from_be_bytes([fitted[4], fitted[5]]),
+            1,
+            "question kept"
+        );
+        assert_eq!(
+            u16::from_be_bytes([fitted[6], fitted[7]]),
+            0,
+            "answers dropped"
+        );
+
+        let edns = MessageBuilder::query("example.com", TYPE_A, CLASS_IN)
+            .with_opt(OptBuilder::new(1232))
+            .finish()
+            .expect("edns query");
+        let response = large_response(&edns, true);
+        assert!(response.len() > 1232);
+        let fitted = fit_udp_response(&edns, response);
+        assert!(fitted.len() <= 1232);
+        assert_eq!(
+            u16::from_be_bytes([fitted[2], fitted[3]]) & FLAG_TC,
+            FLAG_TC
+        );
+        assert!(
+            diting_dns_wire::build::parse_opt(&fitted).is_some(),
+            "OPT kept"
+        );
+    }
+
+    #[test]
+    fn unparsable_oversized_udp_response_falls_back_to_tc_header() {
+        let query = crate::resolver::build_query("example.com", TYPE_A).expect("query");
+        let mut malformed = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0];
+        malformed.resize(600, 0xff);
+        let fitted = fit_udp_response(&query, malformed);
+        assert_eq!(fitted.len(), 12);
+        assert_eq!(&fitted[..2], &[0x12, 0x34]);
+        assert_eq!(
+            u16::from_be_bytes([fitted[2], fitted[3]]) & FLAG_TC,
+            FLAG_TC
+        );
+        assert_eq!(&fitted[4..12], &[0u8; 8]);
     }
 }

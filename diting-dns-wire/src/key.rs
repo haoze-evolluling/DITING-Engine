@@ -20,7 +20,10 @@ pub struct KeyParts {
 }
 
 pub fn write_question_key(wire: &[u8], out: &mut [u8]) -> Option<KeyParts> {
-    if wire.len() < 12 || read_u16(wire, 4)? == 0 {
+    // Only single-question queries are keyed. A multi-question query
+    // must not share a flight or cache entry with another query whose
+    // extra questions differ, so it is left unkeyed.
+    if wire.len() < 12 || read_u16(wire, 4)? != 1 {
         return None;
     }
 

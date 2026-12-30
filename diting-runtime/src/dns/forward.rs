@@ -254,9 +254,11 @@ pub async fn forward(
 }
 
 /// Judges chain targets after the QNAME itself passed. An explicit
-/// allow on the QNAME wins over any target: a name the user allowlisted
-/// that CNAMEs into a blocked domain still resolves, and a non-empty
-/// allowlist-only mode only lets explicitly allowed QNAMEs through.
+/// allow on every QNAME wins over any target: a name the user
+/// allowlisted that CNAMEs into a blocked domain still resolves, and a
+/// non-empty allowlist-only mode only lets explicitly allowed QNAMEs
+/// through. A mixed multi-question query still checks chain targets so
+/// one allowed QNAME cannot exempt another question's chain.
 /// `__ALLOW__` is the reason `Policy::evaluate` gives for an allow rule.
 fn blocked_chain(
     engine: &Arc<Engine>,
@@ -271,12 +273,14 @@ fn blocked_chain(
     if !engine.policy().is_active() || !engine.policy().has_rules() {
         return None;
     }
-    if qnames.iter().any(|qname| {
-        engine
-            .policy()
-            .evaluate(qname, app_name, qtype)
-            .is_some_and(|verdict| verdict.reason == "__ALLOW__")
-    }) {
+    if !qnames.is_empty()
+        && qnames.iter().all(|qname| {
+            engine
+                .policy()
+                .evaluate(qname, app_name, qtype)
+                .is_some_and(|verdict| verdict.reason == "__ALLOW__")
+        })
+    {
         return None;
     }
     let plan = diting_response_core::plan_strs(
@@ -387,6 +391,43 @@ mod tests {
             blocked_chain(&engine, &["other.example".to_string()], &targets, 1, "app").as_deref(),
             Some("tracker.example"),
             "a QNAME without an allow rule does not rescue the chain"
+        );
+    }
+
+    #[test]
+    fn a_mixed_multi_question_query_still_checks_chain_targets() {
+        let engine = Arc::new(Engine::new());
+        engine.set_filter_dns(true);
+        let error = engine.apply_rule_snapshot(
+            r#"{"filterEnabled":true,"globalAllow":["keep.example","also.example"],"globalBlock":["tracker.example"]}"#,
+        );
+        assert!(error.is_empty(), "{error}");
+        let targets = [ChainTarget {
+            domain: "tracker.example".to_string(),
+            kind: diting_dns_wire::ChainKind::Cname,
+        }];
+        assert_eq!(
+            blocked_chain(
+                &engine,
+                &["keep.example".to_string(), "other.example".to_string()],
+                &targets,
+                1,
+                "app",
+            )
+            .as_deref(),
+            Some("tracker.example"),
+            "one allowed QNAME must not exempt another QNAME's chain"
+        );
+        assert_eq!(
+            blocked_chain(
+                &engine,
+                &["keep.example".to_string(), "also.example".to_string()],
+                &targets,
+                1,
+                "app",
+            ),
+            None,
+            "every QNAME allowed exempts the chain"
         );
     }
 

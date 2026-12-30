@@ -267,13 +267,20 @@ fn spawn_udp(
                         .await
                         {
                             crate::dns::remember_answers(&engine, &query, &response);
+                            let response = crate::dns::fit_udp_response(&query, response);
                             let _ = replies.send((response, peer)).await;
                         }
                     });
                 }
                 reply = answered.recv() => {
                     let Some((response, peer)) = reply else { return };
-                    let _ = socket.send_to(&response, peer).await;
+                    if let Err(error) = socket.send_to(&response, peer).await {
+                        if !stopped.load(Ordering::Acquire) {
+                            engine.log_error(&format!(
+                                "Standalone UDP reply to {peer} failed: {error}"
+                            ));
+                        }
+                    }
                 }
             }
         }

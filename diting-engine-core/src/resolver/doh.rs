@@ -81,20 +81,30 @@ impl DohClient {
             StatusKind::Other => return Err(format!("DoH status {}", response.status().as_u16())),
         }
 
-        let body = response
-            .into_body()
-            .collect()
-            .await
-            .map_err(|error| format!("DoH read: {error}"))?
-            .to_bytes();
         let limit = TUNING.max_read_bytes.max(1) as usize;
-        let body = if body.len() > limit {
-            &body[..limit]
-        } else {
-            &body[..]
-        };
-        Ok(body.to_vec())
+        let mut body = response.into_body();
+        let mut out = Vec::new();
+        while out.len() < limit {
+            let Some(frame) = body.frame().await else {
+                break;
+            };
+            let frame = frame.map_err(|error| format!("DoH read: {error}"))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if append_limited(&mut out, &data, limit) {
+                break;
+            }
+        }
+        Ok(out)
     }
+}
+
+fn append_limited(out: &mut Vec<u8>, chunk: &[u8], limit: usize) -> bool {
+    let remaining = limit.saturating_sub(out.len());
+    let take = remaining.min(chunk.len());
+    out.extend_from_slice(&chunk[..take]);
+    out.len() >= limit
 }
 
 fn build_request(uri: &Uri, query: &[u8]) -> Result<Request<Full<Bytes>>, String> {
@@ -194,5 +204,21 @@ impl fmt::Debug for TlsIo {
         f.debug_struct("TlsIo")
             .field("h2", &self.h2)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_limited;
+
+    #[test]
+    fn limited_append_stops_at_the_cap() {
+        let mut out = Vec::new();
+        assert!(!append_limited(&mut out, b"abc", 5));
+        assert_eq!(out, b"abc");
+        assert!(append_limited(&mut out, b"defg", 5));
+        assert_eq!(out, b"abcde");
+        assert!(append_limited(&mut out, b"more", 5));
+        assert_eq!(out, b"abcde");
     }
 }

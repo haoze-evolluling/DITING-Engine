@@ -546,6 +546,28 @@ fn pack_name_decodes_escapes() {
 }
 
 #[test]
+fn question_key_covers_only_single_question_queries() {
+    let single = query_message("Example.COM.", TYPE_A);
+    let key = question_key(&single).expect("single question key");
+    assert_eq!(key.key, b"example.com:1:1");
+    assert_eq!(
+        (key.name_len, key.qtype, key.qclass),
+        (11, TYPE_A, CLASS_IN)
+    );
+
+    let mut multi = single.clone();
+    multi[4..6].copy_from_slice(&2u16.to_be_bytes());
+    multi.extend(name_wire("second.example."));
+    multi.extend(TYPE_AAAA.to_be_bytes());
+    multi.extend(CLASS_IN.to_be_bytes());
+    assert!(question_key(&multi).is_none(), "multi-question is unkeyed");
+
+    let mut empty = single;
+    empty[4..6].copy_from_slice(&0u16.to_be_bytes());
+    assert!(question_key(&empty).is_none());
+}
+
+#[test]
 fn pack_name_rejects_malformed_presentation() {
     for name in [
         "",

@@ -32,6 +32,7 @@ pub async fn serve_udp(
         return;
     };
     crate::dns::remember_answers(&engine, &datagram.payload, &response);
+    let response = crate::dns::fit_udp_response(&datagram.payload, response);
     engine
         .traffic()
         .record(context.uid, 0, response.len() as i64);

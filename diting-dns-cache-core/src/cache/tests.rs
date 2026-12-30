@@ -584,3 +584,17 @@ fn malformed_queries_and_responses_are_rejected() {
     assert!(!cache.put(&query("bad.example.", TYPE_A), &[0u8; 11]));
     cache.close();
 }
+
+#[test]
+fn multi_question_queries_bypass_the_cache() {
+    let cache = Cache::new(config());
+    let mut request = query("multi.example.", TYPE_A);
+    request[4..6].copy_from_slice(&2u16.to_be_bytes());
+    request.extend(name_wire("second.example."));
+    request.extend(TYPE_AAAA.to_be_bytes());
+    request.extend(CLASS_IN.to_be_bytes());
+    let response = answer("multi.example.", 300, 0, &[[192, 0, 2, 1]]);
+    assert!(!cache.put(&request, &response));
+    assert!(cache.get(&request, true).is_none());
+    cache.close();
+}

@@ -93,6 +93,28 @@ pub fn parse_query(wire: &[u8]) -> Option<Query> {
     })
 }
 
+fn parse_queries(wire: &[u8]) -> Option<Vec<Query>> {
+    let header = parse_header(wire)?;
+    if header.question_count == 0 {
+        return None;
+    }
+    let mut queries = Vec::with_capacity(usize::from(header.question_count));
+    let mut offset = 12usize;
+    for _ in 0..header.question_count {
+        let (question, next) = parse_question(wire, offset, true)?;
+        if next <= offset {
+            return None;
+        }
+        queries.push(Query {
+            name: question.name,
+            qtype: question.qtype,
+            qclass: question.qclass,
+        });
+        offset = next;
+    }
+    Some(queries)
+}
+
 fn address_record(query: &Query, rrtype: u16, rdata: Vec<u8>) -> ReplyRecord {
     ReplyRecord {
         rrtype,
@@ -104,17 +126,19 @@ fn address_record(query: &Query, rrtype: u16, rdata: Vec<u8>) -> ReplyRecord {
 }
 
 pub fn block(query_wire: &[u8], mode: u8) -> Option<ReplyPlan> {
-    let query = parse_query(query_wire)?;
+    let queries = parse_queries(query_wire)?;
     let plan = match mode {
         RESPONSE_NXDOMAIN => ReplyPlan::empty(RCODE_NXDOMAIN, false),
         RESPONSE_REFUSED => ReplyPlan::empty(RCODE_REFUSED, false),
         RESPONSE_NO_DATA => ReplyPlan::empty(RCODE_SUCCESS, false),
         _ => {
             let mut answers = Vec::new();
-            if query.qtype == TYPE_A {
-                answers.push(address_record(&query, TYPE_A, vec![0, 0, 0, 0]));
-            } else if query.qtype == TYPE_AAAA {
-                answers.push(address_record(&query, TYPE_AAAA, vec![0u8; 16]));
+            for query in &queries {
+                if query.qtype == TYPE_A {
+                    answers.push(address_record(query, TYPE_A, vec![0, 0, 0, 0]));
+                } else if query.qtype == TYPE_AAAA {
+                    answers.push(address_record(query, TYPE_AAAA, vec![0u8; 16]));
+                }
             }
             ReplyPlan::with(RCODE_SUCCESS, false, answers)
         }

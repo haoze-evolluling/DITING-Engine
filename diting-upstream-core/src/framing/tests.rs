@@ -26,7 +26,7 @@ fn frame_into_rejects_a_short_buffer() {
 }
 
 #[test]
-fn tcp_lengths_are_unvalidated_but_dot_rejects_zero_and_oversize() {
+fn tcp_lengths_are_unvalidated_but_dot_rejects_zero() {
     assert_eq!(tcp_response_length(&[]), None);
     assert_eq!(tcp_response_length(&[0x01]), None);
     assert_eq!(tcp_response_length(&[0x00, 0x00]), Some(0));
@@ -47,7 +47,11 @@ fn tcp_lengths_are_unvalidated_but_dot_rejects_zero_and_oversize() {
     );
     assert_eq!(
         dot_response_length(&[0x10, 0x01]),
-        Some(DotLength::Invalid(4097))
+        Some(DotLength::Valid(4097))
+    );
+    assert_eq!(
+        dot_response_length(&[0xFF, 0xFF]),
+        Some(DotLength::Valid(65_535))
     );
 }
 

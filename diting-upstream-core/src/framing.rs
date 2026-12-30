@@ -1,6 +1,6 @@
 use crate::tuning::TUNING;
 
-pub const DOT_MAX_RESPONSE_LEN: usize = 4096;
+pub const DOT_MAX_RESPONSE_LEN: usize = u16::MAX as usize;
 
 const TRUNCATED_FLAG: u8 = 0x02;
 const DNS_HEADER_LEN: usize = 12;

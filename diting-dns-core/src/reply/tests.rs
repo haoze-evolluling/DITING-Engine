@@ -269,6 +269,27 @@ fn render_echoes_every_question_of_a_multi_question_query() {
 }
 
 #[test]
+fn block_custom_ip_answers_every_question() {
+    let query_wire = two_question_query(
+        "first.example.",
+        TYPE_A,
+        Some(("second.example.", TYPE_AAAA)),
+    );
+    let plan = block(&query_wire, RESPONSE_CUSTOM_IP).expect("plan");
+    assert_eq!(plan.answers.len(), 2);
+    assert_eq!(plan.answers[0].name, "first.example.");
+    assert_eq!(plan.answers[0].rrtype, TYPE_A);
+    assert_eq!(plan.answers[0].rdata, vec![0, 0, 0, 0]);
+    assert_eq!(plan.answers[1].name, "second.example.");
+    assert_eq!(plan.answers[1].rrtype, TYPE_AAAA);
+    assert_eq!(plan.answers[1].rdata, vec![0u8; 16]);
+
+    let wire = render(&query_wire, &plan).expect("renders");
+    assert_eq!(u16::from_be_bytes([wire[4], wire[5]]), 2);
+    assert_eq!(u16::from_be_bytes([wire[6], wire[7]]), 2);
+}
+
+#[test]
 fn render_writes_answer_records() {
     let query_wire = query("blocked.example.", TYPE_A);
     let plan = block(&query_wire, RESPONSE_CUSTOM_IP).expect("plan");
