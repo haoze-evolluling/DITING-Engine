@@ -222,6 +222,8 @@ pub unsafe extern "C" fn diting_mitm_blacklist(
         if payload_out.is_null() || payload_len.is_null() {
             return 0;
         }
+        *payload_out = std::ptr::null_mut();
+        *payload_len = 0;
         let (Some(filter), Some(host), Some(reason)) = (
             handle.as_ref(),
             text(host, host_len),

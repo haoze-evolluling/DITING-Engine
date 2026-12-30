@@ -468,3 +468,64 @@ fn a_null_handle_is_a_no_op() {
         diting_dns_cache_free(std::ptr::null_mut());
     }
 }
+
+#[test]
+fn parameter_failures_clear_the_output_payload() {
+    let sentinel = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let query = query_message("null.example.", TYPE_A);
+    let mut payload = sentinel;
+    let mut payload_len = 77usize;
+    assert_eq!(
+        unsafe {
+            diting_dns_cache_get(
+                std::ptr::null_mut(),
+                query.as_ptr(),
+                query.len(),
+                1,
+                &mut payload,
+                &mut payload_len,
+            )
+        },
+        GET_BAD_ARGS
+    );
+    assert!(payload.is_null());
+    assert_eq!(payload_len, 0);
+
+    let mut flags = 0u8;
+    let mut message = sentinel;
+    let mut message_len = 77usize;
+    assert_eq!(
+        unsafe {
+            diting_dns_cache_update_policy(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                &mut flags,
+                &mut message,
+                &mut message_len,
+            )
+        },
+        STATUS_BAD_ARGS
+    );
+    assert!(message.is_null());
+    assert_eq!(message_len, 0);
+
+    let handle = build(&test_config(true, false));
+    let mut payload = sentinel;
+    let mut payload_len = 77usize;
+    assert_eq!(
+        unsafe {
+            diting_dns_cache_get(
+                handle.raw,
+                std::ptr::null(),
+                1,
+                1,
+                &mut payload,
+                &mut payload_len,
+            )
+        },
+        GET_BAD_ARGS
+    );
+    assert!(payload.is_null());
+    assert_eq!(payload_len, 0);
+}

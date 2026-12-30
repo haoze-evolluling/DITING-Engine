@@ -26,7 +26,12 @@ pub unsafe extern "C" fn diting_cert_generate(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if handle_out.is_null() || out.is_null() || out_len.is_null() {
+    if out.is_null() || out_len.is_null() {
+        return STATUS_BAD_ARGUMENT;
+    }
+    *out = std::ptr::null_mut();
+    *out_len = 0;
+    if handle_out.is_null() {
         return STATUS_BAD_ARGUMENT;
     }
     let result = catch_unwind(AssertUnwindSafe(|| CertAuthority::generate(now_unix)));
@@ -67,7 +72,12 @@ pub unsafe extern "C" fn diting_cert_load(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
-    if handle_out.is_null() || out.is_null() || out_len.is_null() {
+    if out.is_null() || out_len.is_null() {
+        return STATUS_BAD_ARGUMENT;
+    }
+    *out = std::ptr::null_mut();
+    *out_len = 0;
+    if handle_out.is_null() {
         return STATUS_BAD_ARGUMENT;
     }
     let (Some(cert), Some(key)) = (text(cert, cert_len), text(key, key_len)) else {
@@ -101,6 +111,8 @@ pub unsafe extern "C" fn diting_cert_ca_pem(
     if out.is_null() || out_len.is_null() {
         return STATUS_BAD_ARGUMENT;
     }
+    *out = std::ptr::null_mut();
+    *out_len = 0;
     let Some(authority) = handle.as_ref() else {
         return STATUS_BAD_ARGUMENT;
     };
@@ -125,6 +137,8 @@ pub unsafe extern "C" fn diting_cert_issue(
     if out.is_null() || out_len.is_null() {
         return STATUS_BAD_ARGUMENT;
     }
+    *out = std::ptr::null_mut();
+    *out_len = 0;
     let (Some(authority), Some(host)) = (handle.as_ref(), text(host, host_len)) else {
         return if handle.is_null() {
             STATUS_BAD_ARGUMENT

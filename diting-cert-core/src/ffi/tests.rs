@@ -249,3 +249,88 @@ fn ev_check_is_a_single_integer() {
     assert_eq!(unsafe { diting_cert_is_ev(dv.as_ptr(), dv.len()) }, 0);
     assert_eq!(unsafe { diting_cert_is_ev([0xffu8].as_ptr(), 1) }, 0);
 }
+
+#[test]
+fn failure_paths_clear_the_output_payload() {
+    let sentinel = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let mut pointer = sentinel;
+    let mut length = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_cert_generate(0, std::ptr::null_mut(), &mut pointer, &mut length),
+            STATUS_BAD_ARGUMENT
+        );
+    }
+    assert!(pointer.is_null());
+    assert_eq!(length, 0);
+
+    let mut pointer = sentinel;
+    let mut length = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_cert_ca_pem(std::ptr::null(), &mut pointer, &mut length),
+            STATUS_BAD_ARGUMENT
+        );
+    }
+    assert!(pointer.is_null());
+    assert_eq!(length, 0);
+
+    let mut pointer = sentinel;
+    let mut length = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_cert_issue(
+                std::ptr::null(),
+                b"h".as_ptr(),
+                1,
+                0,
+                &mut pointer,
+                &mut length
+            ),
+            STATUS_BAD_ARGUMENT
+        );
+    }
+    assert!(pointer.is_null());
+    assert_eq!(length, 0);
+
+    let (authority, _) = generate(1_794_052_800);
+    let mut pointer = sentinel;
+    let mut length = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_cert_issue(
+                authority,
+                [0xffu8, 0xfe].as_ptr(),
+                2,
+                0,
+                &mut pointer,
+                &mut length
+            ),
+            STATUS_BAD_PAYLOAD
+        );
+    }
+    assert!(pointer.is_null());
+    assert_eq!(length, 0);
+
+    let mut pointer = sentinel;
+    let mut length = 77usize;
+    let mut loaded: *mut CertAuthority = std::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            diting_cert_load(
+                [0xffu8].as_ptr(),
+                1,
+                std::ptr::null(),
+                0,
+                0,
+                &mut loaded,
+                &mut pointer,
+                &mut length
+            ),
+            STATUS_BAD_PAYLOAD
+        );
+    }
+    assert!(pointer.is_null());
+    assert_eq!(length, 0);
+    unsafe { diting_cert_free(authority) };
+}

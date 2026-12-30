@@ -72,6 +72,8 @@ pub unsafe extern "C" fn diting_dns_cache_new(
         if flags_out.is_null() || message_out.is_null() || message_len.is_null() {
             return std::ptr::null_mut();
         }
+        *message_out = std::ptr::null_mut();
+        *message_len = 0;
         let Some(data) = input(config, config_len) else {
             write_payload(
                 message("config pointer is null".to_string()),
@@ -123,12 +125,14 @@ pub unsafe extern "C" fn diting_dns_cache_update_policy(
     message_len: *mut usize,
 ) -> u32 {
     diting_ffi_core::guard(STATUS_BAD_ARGS, || {
-        let Some(cache) = handle.as_ref() else {
-            return STATUS_BAD_ARGS;
-        };
         if flags_out.is_null() || message_out.is_null() || message_len.is_null() {
             return STATUS_BAD_ARGS;
         }
+        *message_out = std::ptr::null_mut();
+        *message_len = 0;
+        let Some(cache) = handle.as_ref() else {
+            return STATUS_BAD_ARGS;
+        };
         let Some(data) = input(config, config_len) else {
             write_payload(
                 message("config pointer is null".to_string()),
@@ -172,12 +176,14 @@ pub unsafe extern "C" fn diting_dns_cache_get(
     payload_len: *mut usize,
 ) -> u32 {
     diting_ffi_core::guard(GET_BAD_ARGS, || {
-        let Some(cache) = handle.as_ref() else {
-            return GET_BAD_ARGS;
-        };
         if payload_out.is_null() || payload_len.is_null() {
             return GET_BAD_ARGS;
         }
+        *payload_out = std::ptr::null_mut();
+        *payload_len = 0;
+        let Some(cache) = handle.as_ref() else {
+            return GET_BAD_ARGS;
+        };
         let Some(data) = input(query, query_len) else {
             return GET_BAD_ARGS;
         };

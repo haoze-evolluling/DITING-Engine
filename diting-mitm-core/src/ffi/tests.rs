@@ -303,3 +303,70 @@ fn detailed_host_list_and_diagnostics_cross_the_boundary() {
         assert!(data.len() > 1 + 5 * 8 + 12);
     }
 }
+
+#[test]
+fn a_refused_blacklist_clears_the_output_payload() {
+    let filter = Handle::new();
+    let sentinel = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let invalid = [0xFFu8, 0xFE];
+    unsafe {
+        let cases: Vec<(*const Filter, *const u8, usize, *const u8, usize)> = vec![
+            (
+                std::ptr::null(),
+                bytes("example.com").0,
+                11,
+                bytes("pinning").0,
+                7,
+            ),
+            (
+                filter.0,
+                invalid.as_ptr(),
+                invalid.len(),
+                bytes("pinning").0,
+                7,
+            ),
+            (
+                filter.0,
+                bytes("example.com").0,
+                11,
+                invalid.as_ptr(),
+                invalid.len(),
+            ),
+            (filter.0, bytes("   ").0, 3, bytes("pinning").0, 7),
+        ];
+        for (handle, host, host_len, reason, reason_len) in cases {
+            let mut payload = sentinel;
+            let mut payload_len = 77usize;
+            let status = diting_mitm_blacklist(
+                handle,
+                host,
+                host_len,
+                reason,
+                reason_len,
+                0,
+                &mut payload,
+                &mut payload_len,
+            );
+            assert_eq!(status, 0);
+            assert!(payload.is_null());
+            assert_eq!(payload_len, 0);
+        }
+
+        blacklist(filter.0, "pinned.example", "EV", 0).expect("added");
+        let mut payload = sentinel;
+        let mut payload_len = 77usize;
+        let status = diting_mitm_blacklist(
+            filter.0,
+            bytes("pinned.example").0,
+            14,
+            bytes("again").0,
+            5,
+            0,
+            &mut payload,
+            &mut payload_len,
+        );
+        assert_eq!(status, 0);
+        assert!(payload.is_null());
+        assert_eq!(payload_len, 0);
+    }
+}

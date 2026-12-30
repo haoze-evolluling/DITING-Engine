@@ -340,3 +340,52 @@ fn rewrite_table_handle_round_trips() {
     unsafe { diting_dns_rewrite_free(handle) };
     assert!(unsafe { diting_dns_rewrite_new(std::ptr::null(), 1) }.is_null());
 }
+
+#[test]
+fn failure_paths_clear_the_output_slots() {
+    let sentinel = std::ptr::NonNull::<u8>::dangling().as_ptr();
+    let mut out = sentinel;
+    let mut out_len = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_dns_query_info(std::ptr::null(), 1, &mut out, &mut out_len),
+            STATUS_BAD_ARGUMENT
+        );
+    }
+    assert!(out.is_null());
+    assert_eq!(out_len, 0);
+
+    let raw_answer = answer(&query("example.com."), [1, 2, 3, 4]);
+    let mut out = sentinel;
+    let mut out_len = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_dns_extract(raw_answer.as_ptr(), 14, &mut out, &mut out_len),
+            STATUS_BAD_PAYLOAD
+        );
+    }
+    assert!(out.is_null());
+    assert_eq!(out_len, 0);
+
+    let mut out = sentinel;
+    let mut out_len = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_dns_reply_local_asset([0u8; 3].as_ptr(), 3, &mut out, &mut out_len),
+            STATUS_BAD_PAYLOAD
+        );
+    }
+    assert!(out.is_null());
+    assert_eq!(out_len, 0);
+
+    let mut out = sentinel;
+    let mut out_len = 77usize;
+    unsafe {
+        assert_eq!(
+            diting_dns_rewrite_lookup(std::ptr::null(), b"x".as_ptr(), 1, &mut out, &mut out_len),
+            STATUS_BAD_ARGUMENT
+        );
+    }
+    assert!(out.is_null());
+    assert_eq!(out_len, 0);
+}

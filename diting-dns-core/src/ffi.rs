@@ -34,7 +34,12 @@ pub unsafe extern "C" fn diting_dns_query_info(
     out_len: *mut usize,
 ) -> u32 {
     diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
-        if out.is_null() || out_len.is_null() || (query.is_null() && query_len > 0) {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
+        if query.is_null() && query_len > 0 {
             return STATUS_BAD_ARGUMENT;
         }
         let data = if query_len == 0 {
@@ -61,11 +66,12 @@ pub unsafe extern "C" fn diting_dns_validate(
     out_len: *mut usize,
 ) -> u32 {
     diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
-        if out.is_null()
-            || out_len.is_null()
-            || (query.is_null() && query_len > 0)
-            || (response.is_null() && response_len > 0)
-        {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
+        if (query.is_null() && query_len > 0) || (response.is_null() && response_len > 0) {
             return STATUS_BAD_ARGUMENT;
         }
         let query = if query_len == 0 {
@@ -96,7 +102,12 @@ pub unsafe extern "C" fn diting_dns_extract(
     out_len: *mut usize,
 ) -> u32 {
     diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
-        if out.is_null() || out_len.is_null() || (response.is_null() && response_len > 0) {
+        if out.is_null() || out_len.is_null() {
+            return STATUS_BAD_ARGUMENT;
+        }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
+        if response.is_null() && response_len > 0 {
             return STATUS_BAD_ARGUMENT;
         }
         let data = if response_len == 0 {
@@ -182,6 +193,8 @@ unsafe fn write_plan(
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> u32 {
+    *out = std::ptr::null_mut();
+    *out_len = 0;
     let Some(plan) = plan else {
         return STATUS_BAD_PAYLOAD;
     };
@@ -204,6 +217,8 @@ pub unsafe extern "C" fn diting_dns_reply_block(
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
         let Some(query) = bytes(query, query_len) else {
             return STATUS_BAD_ARGUMENT;
         };
@@ -223,6 +238,8 @@ pub unsafe extern "C" fn diting_dns_reply_local_asset(
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
         let Some(query) = bytes(query, query_len) else {
             return STATUS_BAD_ARGUMENT;
         };
@@ -241,6 +258,8 @@ pub unsafe extern "C" fn diting_dns_reply_ddr(
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
         let Some(query) = bytes(query, query_len) else {
             return STATUS_BAD_ARGUMENT;
         };
@@ -259,6 +278,8 @@ pub unsafe extern "C" fn diting_dns_reply_servfail(
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
         let Some(query) = bytes(query, query_len) else {
             return STATUS_BAD_ARGUMENT;
         };
@@ -279,6 +300,8 @@ pub unsafe extern "C" fn diting_dns_reply_rewrite_ip(
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
         let (Some(query), Some(ip)) = (bytes(query, query_len), text(ip, ip_len)) else {
             return STATUS_BAD_ARGUMENT;
         };
@@ -301,6 +324,8 @@ pub unsafe extern "C" fn diting_dns_reply_rewrite_cname(
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
         let (Some(query), Some(target), Some(resolved)) = (
             bytes(query, query_len),
             text(target, target_len),
@@ -337,12 +362,14 @@ pub unsafe extern "C" fn diting_dns_rewrite_lookup(
     out_len: *mut usize,
 ) -> u32 {
     diting_ffi_core::guard(STATUS_BAD_ARGUMENT, || {
-        let (Some(table), Some(domain)) = (handle.as_ref(), text(domain, domain_len)) else {
-            return STATUS_BAD_ARGUMENT;
-        };
         if out.is_null() || out_len.is_null() {
             return STATUS_BAD_ARGUMENT;
         }
+        *out = std::ptr::null_mut();
+        *out_len = 0;
+        let (Some(table), Some(domain)) = (handle.as_ref(), text(domain, domain_len)) else {
+            return STATUS_BAD_ARGUMENT;
+        };
         let Ok(encoded) = encode_lookup(table.lookup(domain)) else {
             return STATUS_BAD_PAYLOAD;
         };
