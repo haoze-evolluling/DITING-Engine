@@ -54,12 +54,7 @@ impl Engine {
         self.blocked_queries.store(0, Ordering::Relaxed);
         *slot = Some(session);
         drop(slot);
-        let outbound = self.outbound();
-        if outbound.config().enabled() {
-            outbound.report("connecting", "");
-        } else {
-            outbound.report("disabled", "");
-        }
+        self.report_initial_outbound_status();
         self.start_traffic_ticker();
         Ok(())
     }
@@ -75,6 +70,7 @@ impl Engine {
         if let Some(previous) = previous {
             previous.stop();
         }
+        self.report_initial_outbound_status();
         let ticker_running = self
             .ticker
             .lock()
@@ -188,12 +184,23 @@ impl Engine {
             running.store(false, Ordering::Release);
         }
     }
+
+    fn report_initial_outbound_status(&self) {
+        let outbound = self.outbound();
+        if outbound.config().enabled() {
+            outbound.report("connecting", "");
+        } else {
+            outbound.report("disabled", "");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outbound::StatusSink;
     use crate::tunnel::MemoryLink;
+    use std::sync::Mutex;
 
     #[test]
     fn restart_replaces_the_running_session_after_the_new_one_starts() {
@@ -210,5 +217,44 @@ mod tests {
         assert!(!second.is_closed());
         engine.stop_full();
         assert!(second.is_closed());
+    }
+
+    #[test]
+    fn restart_reports_the_initial_outbound_status() {
+        struct Recorder(Mutex<Vec<(String, String)>>);
+        impl StatusSink for Recorder {
+            fn status(&self, state: &str, message: &str) {
+                self.0
+                    .lock()
+                    .expect("recorder")
+                    .push((state.to_string(), message.to_string()));
+            }
+        }
+        let engine = Arc::new(Engine::new());
+        let first = Arc::new(MemoryLink::new(1400));
+        engine.start_full_with_link(first.clone()).expect("start");
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        engine.set_outbound_status_sink(Some(recorder.clone()));
+        assert_eq!(
+            *recorder.0.lock().expect("recorder"),
+            vec![("disabled".to_string(), String::new())]
+        );
+        assert!(engine
+            .configure_outbound_proxy(
+                r#"{"enabled":true,"protocol":"socks5","host":"127.0.0.1","port":1080}"#
+            )
+            .is_empty());
+        let second = Arc::new(MemoryLink::new(1400));
+        engine
+            .restart_full_with_link(second.clone())
+            .expect("restart");
+        assert_eq!(
+            *recorder.0.lock().expect("recorder"),
+            vec![
+                ("disabled".to_string(), String::new()),
+                ("connecting".to_string(), String::new())
+            ]
+        );
+        engine.stop_full();
     }
 }
