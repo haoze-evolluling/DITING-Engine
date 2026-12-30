@@ -3,17 +3,96 @@ use std::sync::Arc;
 
 use super::Engine;
 
+const NO_NODE: u32 = u32::MAX;
+const NO_RULE: u32 = u32::MAX;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Rule {
-    network: IpAddr,
-    prefix: u8,
     is_allow: bool,
     cidr: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct TrieNode {
+    children: [u32; 2],
+    rule: u32,
+}
+
+#[derive(Debug)]
+struct PrefixTrie {
+    bits: u8,
+    nodes: Vec<TrieNode>,
+}
+
+impl PrefixTrie {
+    fn new(bits: u8) -> Self {
+        Self {
+            bits,
+            nodes: vec![TrieNode {
+                children: [NO_NODE; 2],
+                rule: NO_RULE,
+            }],
+        }
+    }
+
+    fn insert(&mut self, network: u128, prefix: u8, rule: u32, is_allow: bool, rules: &[Rule]) {
+        let mut node = 0u32;
+        for shift in (self.bits - prefix..self.bits).rev() {
+            let bit = ((network >> shift) & 1) as usize;
+            let next = self.nodes[node as usize].children[bit];
+            node = if next == NO_NODE {
+                let created = self.nodes.len() as u32;
+                self.nodes.push(TrieNode {
+                    children: [NO_NODE; 2],
+                    rule: NO_RULE,
+                });
+                self.nodes[node as usize].children[bit] = created;
+                created
+            } else {
+                next
+            };
+        }
+        let existing = self.nodes[node as usize].rule;
+        let replace = existing == NO_RULE || (is_allow && !rules[existing as usize].is_allow);
+        if replace {
+            self.nodes[node as usize].rule = rule;
+        }
+    }
+
+    fn lookup(&self, address: u128) -> Option<u32> {
+        let mut node = 0u32;
+        let mut best = self.nodes[0].rule;
+        for shift in (0..self.bits).rev() {
+            let bit = ((address >> shift) & 1) as usize;
+            let next = self.nodes[node as usize].children[bit];
+            if next == NO_NODE {
+                break;
+            }
+            node = next;
+            let rule = self.nodes[node as usize].rule;
+            if rule != NO_RULE {
+                best = rule;
+            }
+        }
+        (best != NO_RULE).then_some(best)
+    }
+}
+
+#[derive(Debug)]
 pub struct IpRuleStore {
     rules: Vec<Rule>,
+    v4: PrefixTrie,
+    v6: PrefixTrie,
+}
+
+impl Default for IpRuleStore {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            v4: PrefixTrie::new(32),
+            v6: PrefixTrie::new(128),
+        }
+    }
 }
 
 impl IpRuleStore {
@@ -30,13 +109,34 @@ impl IpRuleStore {
         }
         let decoded: Vec<RawRule> = serde_json::from_str(payload)
             .map_err(|error| format!("SetIpRules: invalid JSON: {error}"))?;
-        let mut rules = Vec::with_capacity(decoded.len());
+        let mut store = Self::default();
         for raw in decoded {
-            if let Some(rule) = parse_rule(&raw.cidr, raw.is_allow) {
-                rules.push(rule);
+            let Some(parsed) = parse_rule(&raw.cidr, raw.is_allow) else {
+                continue;
+            };
+            let index = store.rules.len() as u32;
+            let is_allow = parsed.is_allow;
+            let prefix = parsed.prefix;
+            let network = parsed.network;
+            store.rules.push(Rule {
+                is_allow,
+                cidr: parsed.cidr,
+            });
+            let rules = &store.rules;
+            match network {
+                IpAddr::V4(address) => {
+                    store
+                        .v4
+                        .insert(u32::from(address) as u128, prefix, index, is_allow, rules)
+                }
+                IpAddr::V6(address) => {
+                    store
+                        .v6
+                        .insert(u128::from(address), prefix, index, is_allow, rules)
+                }
             }
         }
-        Ok(Self { rules })
+        Ok(store)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -63,29 +163,22 @@ impl IpRuleStore {
     }
 
     fn best(&self, address: IpAddr) -> Option<&Rule> {
-        let mut best: Option<&Rule> = None;
-        for rule in &self.rules {
-            if !contains(rule, address) {
-                continue;
-            }
-            match best {
-                None => best = Some(rule),
-                Some(current)
-                    if rule.prefix > current.prefix
-                        || (rule.prefix == current.prefix
-                            && rule.is_allow
-                            && !current.is_allow) =>
-                {
-                    best = Some(rule);
-                }
-                _ => {}
-            }
-        }
-        best
+        let index = match address {
+            IpAddr::V4(address) => self.v4.lookup(u32::from(address) as u128),
+            IpAddr::V6(address) => self.v6.lookup(u128::from(address)),
+        }?;
+        self.rules.get(index as usize)
     }
 }
 
-fn parse_rule(cidr: &str, is_allow: bool) -> Option<Rule> {
+struct ParsedRule {
+    network: IpAddr,
+    prefix: u8,
+    is_allow: bool,
+    cidr: String,
+}
+
+fn parse_rule(cidr: &str, is_allow: bool) -> Option<ParsedRule> {
     let (base, prefix) = match cidr.split_once('/') {
         Some((base, bits)) => (base, Some(bits.parse::<u8>().ok()?)),
         None => (cidr, None),
@@ -99,7 +192,7 @@ fn parse_rule(cidr: &str, is_allow: bool) -> Option<Rule> {
     if prefix > max {
         return None;
     }
-    Some(Rule {
+    Some(ParsedRule {
         network: mask(address, prefix),
         prefix,
         is_allow,
@@ -134,18 +227,6 @@ fn mask(address: IpAddr, prefix: u8) -> IpAddr {
     match address {
         IpAddr::V4(v4) => IpAddr::V4(Ipv4Addr::from(u32::from(v4) & mask4(prefix))),
         IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & mask6(prefix))),
-    }
-}
-
-fn contains(rule: &Rule, address: IpAddr) -> bool {
-    match (rule.network, address) {
-        (IpAddr::V4(network), IpAddr::V4(address)) => {
-            u32::from(address) & mask4(rule.prefix) == u32::from(network)
-        }
-        (IpAddr::V6(network), IpAddr::V6(address)) => {
-            u128::from(address) & mask6(rule.prefix) == u128::from(network)
-        }
-        _ => false,
     }
 }
 
@@ -229,6 +310,34 @@ mod tests {
             store.blocked(["::ffff:1.2.3.4"].into_iter()),
             None,
             "a mapped answer must not match an unrelated v6 prefix"
+        );
+    }
+
+    #[test]
+    fn longest_prefix_and_allow_ties_are_independent_of_rule_order() {
+        let store = IpRuleStore::from_json(
+            r#"[{"cidr":"10.0.0.0/8","isAllow":true},
+                {"cidr":"10.0.0.0/8","isAllow":false},
+                {"cidr":"10.1.0.0/16","isAllow":false},
+                {"cidr":"10.1.2.0/24","isAllow":true},
+                {"cidr":"2001:db8::/32","isAllow":true},
+                {"cidr":"2001:db8:1::/48","isAllow":false}]"#,
+        )
+        .expect("payload");
+        assert_eq!(
+            store.blocked(["10.2.0.1"].into_iter()),
+            None,
+            "an allow rule wins a same-prefix tie regardless of order"
+        );
+        assert_eq!(
+            store.blocked(["10.1.3.1"].into_iter()),
+            Some("10.1.0.0/16".to_string())
+        );
+        assert_eq!(store.blocked(["10.1.2.3"].into_iter()), None);
+        assert_eq!(store.blocked(["2001:db8:2::1"].into_iter()), None);
+        assert_eq!(
+            store.blocked(["2001:db8:1::1"].into_iter()),
+            Some("2001:db8:1::/48".to_string())
         );
     }
 

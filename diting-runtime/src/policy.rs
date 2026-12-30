@@ -22,7 +22,11 @@ impl Policy {
             Err(error) => return error,
         };
         let snapshot = Snapshot::build(&request);
-        *self.write() = Some(Arc::new(snapshot));
+        let mut current = self.write();
+        if let Some(previous) = current.as_ref() {
+            snapshot.prewarm_from(previous);
+        }
+        *current = Some(Arc::new(snapshot));
         String::new()
     }
 
@@ -169,5 +173,26 @@ mod tests {
         assert!(!policy.has_rules());
         assert!(!policy.is_active());
         assert!(policy.evaluate("example.test", "", 1).is_none());
+    }
+
+    #[test]
+    fn applying_new_rules_prewarms_and_swaps_the_snapshot() {
+        let policy = Policy::default();
+        assert_eq!(policy.apply(r#"{"globalBlock":["hot.com"]}"#), "");
+        for _ in 0..8 {
+            let verdict = policy.evaluate("hot.com", "", 1).expect("snapshot");
+            assert!(verdict.blocked);
+            assert_eq!(verdict.reason, "hot.com");
+        }
+        assert_eq!(
+            policy.apply(r#"{"globalAllow":["hot.com"],"globalBlock":["*.ads.com"]}"#),
+            ""
+        );
+        let allowed = policy.evaluate("hot.com", "", 1).expect("snapshot");
+        assert!(!allowed.blocked);
+        assert_eq!(allowed.reason, "__ALLOW__");
+        let blocked = policy.evaluate("x.ads.com", "", 1).expect("snapshot");
+        assert!(blocked.blocked);
+        assert_eq!(blocked.reason, "*.ads.com");
     }
 }

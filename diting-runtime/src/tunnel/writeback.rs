@@ -42,7 +42,7 @@ impl WriteBacklog {
                 credit.close();
             }
             if let Some(pool) = &self.pool {
-                pool.release(std::mem::take(&mut entry.data));
+                pool.release_initialized(std::mem::take(&mut entry.data));
             }
         }
     }
@@ -56,7 +56,7 @@ impl WriteBacklog {
     ) -> bool {
         let pool = self.pool.clone();
         let entry = self.entry_with_credit(key, credit);
-        entry.data.extend_from_slice(data);
+        append_data(entry, data);
         flush(&key, entry, net, pool.as_deref());
         entry.data.len() - entry.at > MAX_PENDING_WRITE
     }
@@ -73,7 +73,7 @@ impl WriteBacklog {
         if entry.data.is_empty() && !data.is_empty() {
             entry.data = data;
         } else {
-            entry.data.extend_from_slice(&data);
+            append_data(entry, &data);
         }
         flush(&key, entry, net, pool.as_deref());
         entry.data.len() - entry.at > MAX_PENDING_WRITE
@@ -129,7 +129,7 @@ impl WriteBacklog {
                 credit.close();
             }
             if let Some(pool) = &self.pool {
-                pool.release(std::mem::take(&mut entry.data));
+                pool.release_initialized(std::mem::take(&mut entry.data));
             }
         }
     }
@@ -142,10 +142,25 @@ impl Drop for WriteBacklog {
                 credit.close();
             }
             if let Some(pool) = &self.pool {
-                pool.release(std::mem::take(&mut entry.data));
+                pool.release_initialized(std::mem::take(&mut entry.data));
             }
         }
     }
+}
+
+fn append_data(entry: &mut Entry, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let needed = entry.data.len() + data.len();
+    if needed <= entry.data.capacity() {
+        entry.data.extend_from_slice(data);
+        return;
+    }
+    let mut grown = Vec::with_capacity(needed);
+    grown.extend_from_slice(&entry.data);
+    grown.extend_from_slice(data);
+    entry.data = grown;
 }
 
 fn flush(key: &TcpKey, entry: &mut Entry, net: &mut Netstack, pool: Option<&BufferPool>) {
@@ -174,7 +189,7 @@ fn flush(key: &TcpKey, entry: &mut Entry, net: &mut Netstack, pool: Option<&Buff
             if let Some(pool) = pool {
                 let buffer = std::mem::take(&mut entry.data);
                 if !buffer.is_empty() || buffer.capacity() > 0 {
-                    pool.release(buffer);
+                    pool.release_initialized(buffer);
                 }
             }
         }

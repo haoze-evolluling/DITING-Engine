@@ -38,29 +38,49 @@ impl BufferPool {
 
     /// Returns a buffer of [`CHUNK_BUFFER`] bytes (contents unspecified).
     pub fn acquire_chunk(&self) -> Vec<u8> {
-        self.acquire(&self.chunks, CHUNK_BUFFER, MAX_CHUNK_BUFFERS)
+        self.acquire(&self.chunks, CHUNK_BUFFER)
     }
 
     /// Returns a buffer of [`RELAY_BUFFER`] bytes (contents unspecified).
     pub fn acquire_relay(&self) -> Vec<u8> {
-        self.acquire(&self.relays, RELAY_BUFFER, MAX_RELAY_BUFFERS)
+        self.acquire(&self.relays, RELAY_BUFFER)
     }
 
-    pub fn release_chunk(&self, buffer: Vec<u8>) {
+    pub(crate) fn release_chunk(&self, buffer: Vec<u8>) {
         self.release_into(&self.chunks, buffer, CHUNK_BUFFER, MAX_CHUNK_BUFFERS);
     }
 
-    pub fn release_relay(&self, buffer: Vec<u8>) {
+    pub(crate) fn release_relay(&self, buffer: Vec<u8>) {
         self.release_into(&self.relays, buffer, RELAY_BUFFER, MAX_RELAY_BUFFERS);
     }
 
-    /// Returns a buffer to the matching class based on its capacity, or drops
-    /// it when it grew past the pooled size.
-    pub fn release(&self, buffer: Vec<u8>) {
+    /// Returns a pooled buffer without re-zeroing it.
+    ///
+    /// Callers must guarantee that every byte in `0..buffer.capacity()` is
+    /// initialized; buffers acquired from this pool satisfy that invariant.
+    pub(crate) fn release_initialized(&self, buffer: Vec<u8>) {
         match buffer.capacity() {
             CHUNK_BUFFER => self.release_chunk(buffer),
             RELAY_BUFFER => self.release_relay(buffer),
             _ => {}
+        }
+    }
+
+    /// Returns a buffer to the matching class based on its capacity, or drops
+    /// it when it grew past the pooled size. This safe entry point zero-fills
+    /// the pooled length so buffers from any caller can be reused soundly.
+    pub fn release(&self, mut buffer: Vec<u8>) {
+        let size = match buffer.capacity() {
+            CHUNK_BUFFER => CHUNK_BUFFER,
+            RELAY_BUFFER => RELAY_BUFFER,
+            _ => return,
+        };
+        buffer.clear();
+        buffer.resize(size, 0);
+        if size == CHUNK_BUFFER {
+            self.push(&self.chunks, buffer, MAX_CHUNK_BUFFERS);
+        } else {
+            self.push(&self.relays, buffer, MAX_RELAY_BUFFERS);
         }
     }
 
@@ -73,8 +93,14 @@ impl BufferPool {
         self.lock(&self.chunks).len() + self.lock(&self.relays).len()
     }
 
-    fn acquire(&self, bucket: &Mutex<Vec<Vec<u8>>>, size: usize, _max: usize) -> Vec<u8> {
-        if let Some(buffer) = self.lock(bucket).pop() {
+    fn acquire(&self, bucket: &Mutex<Vec<Vec<u8>>>, size: usize) -> Vec<u8> {
+        if let Some(mut buffer) = self.lock(bucket).pop() {
+            // SAFETY: pooled buffers were created as `vec![0u8; size]` and are
+            // only returned through `release_into` (which checks the capacity
+            // and clears the length) or the zero-filling `release` path. Every
+            // byte in `0..size` was therefore initialized before the length
+            // was cleared, and restoring it avoids a full-buffer memset.
+            unsafe { buffer.set_len(size) };
             return buffer;
         }
         self.fresh_allocations.fetch_add(1, Ordering::Relaxed);
@@ -92,7 +118,10 @@ impl BufferPool {
             return;
         }
         buffer.clear();
-        buffer.resize(size, 0);
+        self.push(bucket, buffer, max);
+    }
+
+    fn push(&self, bucket: &Mutex<Vec<Vec<u8>>>, buffer: Vec<u8>, max: usize) {
         let mut pool = self.lock(bucket);
         if pool.len() < max {
             pool.push(buffer);
@@ -119,6 +148,19 @@ mod tests {
         let again = pool.acquire_relay();
         assert_eq!(again.as_ptr(), ptr);
         assert_eq!(again.len(), RELAY_BUFFER);
+        assert_eq!(pool.fresh_allocations(), 1);
+    }
+
+    #[test]
+    fn truncated_buffers_are_restored_to_full_length_without_zeroing() {
+        let pool = BufferPool::new();
+        let mut buffer = pool.acquire_relay();
+        buffer[..4].copy_from_slice(b"data");
+        buffer.truncate(4);
+        pool.release_relay(buffer);
+        let again = pool.acquire_relay();
+        assert_eq!(again.len(), RELAY_BUFFER);
+        assert_eq!(&again[..4], b"data");
         assert_eq!(pool.fresh_allocations(), 1);
     }
 

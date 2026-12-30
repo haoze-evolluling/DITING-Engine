@@ -67,13 +67,13 @@ fn release_pending(
     read_buf: &mut Option<Vec<u8>>,
 ) {
     if let Some((buffer, _)) = up_pending.take() {
-        pool.release(buffer);
+        pool.release_initialized(buffer);
     }
     if let Some(buffer) = down_pending.take() {
-        pool.release(buffer);
+        pool.release_initialized(buffer);
     }
     if let Some(buffer) = read_buf.take() {
-        pool.release(buffer);
+        pool.release_initialized(buffer);
     }
 }
 
@@ -101,6 +101,16 @@ fn peek_needs_more(peeked: &[u8], eof: bool) -> bool {
     diting_sniffer_core::classify(peeked).incomplete
 }
 
+fn extend_peeked(peeked: &mut Vec<u8>, data: &[u8]) {
+    let capacity = peeked.capacity();
+    peeked.extend_from_slice(data);
+    if peeked.capacity() != capacity {
+        let mut compact = Vec::with_capacity(peeked.len());
+        compact.extend_from_slice(peeked);
+        *peeked = compact;
+    }
+}
+
 async fn peek_client(inbound: &mut mpsc::Receiver<Inbound>, timeout: Duration) -> (Vec<u8>, bool) {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut peeked = match tokio::time::timeout(timeout, inbound.recv()).await {
@@ -112,7 +122,7 @@ async fn peek_client(inbound: &mut mpsc::Receiver<Inbound>, timeout: Duration) -
     loop {
         while peeked.len() < HOST_PEEK_SIZE {
             match inbound.try_recv() {
-                Ok(Inbound::Data(data)) => peeked.extend_from_slice(&data),
+                Ok(Inbound::Data(data)) => extend_peeked(&mut peeked, &data),
                 Ok(Inbound::Eof) => {
                     eof = true;
                     break;
@@ -128,7 +138,7 @@ async fn peek_client(inbound: &mut mpsc::Receiver<Inbound>, timeout: Duration) -
             break;
         }
         match tokio::time::timeout(remaining, inbound.recv()).await {
-            Ok(Some(Inbound::Data(data))) => peeked.extend_from_slice(&data),
+            Ok(Some(Inbound::Data(data))) => extend_peeked(&mut peeked, &data),
             Ok(Some(Inbound::Eof)) | Ok(None) => {
                 eof = true;
                 break;
@@ -370,7 +380,7 @@ pub async fn relay_tcp(
                             if let Some(upload) = &upload {
                                 upload.add_permits(len);
                             }
-                            pool.release(data);
+                            pool.release_initialized(data);
                         }
                         stall_armed = false;
                         upload_waiting = !upload_done;
@@ -401,7 +411,7 @@ pub async fn relay_tcp(
             item = inbound.recv(), if upload_waiting => match item {
                 Some(Inbound::Data(data)) => {
                     if data.is_empty() {
-                        pool.release(data);
+                        pool.release_initialized(data);
                     } else {
                         upload_waiting = false;
                         up_pending = Some((data, 0));
@@ -438,7 +448,7 @@ pub async fn relay_tcp(
                     }
                     Err(_) => {
                         if let Some(data) = down_pending.take() {
-                            pool.release(data);
+                            pool.release_initialized(data);
                         }
                         down_eof = true;
                     }
@@ -455,7 +465,7 @@ pub async fn relay_tcp(
                     Ok(0) => {
                         down_eof = true;
                         if let Some(buffer) = read_buf.take() {
-                            pool.release(buffer);
+                            pool.release_initialized(buffer);
                         }
                     }
                     Ok(read) => {
@@ -467,7 +477,7 @@ pub async fn relay_tcp(
                     Err(_) => {
                         down_eof = true;
                         if let Some(buffer) = read_buf.take() {
-                            pool.release(buffer);
+                            pool.release_initialized(buffer);
                         }
                     }
                 }

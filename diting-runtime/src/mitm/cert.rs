@@ -17,6 +17,7 @@ pub const ALPN: &[u8] = b"http/1.1";
 pub const RENEW_MARGIN_SECS: i64 = 5 * 60;
 pub const MAX_CACHED_LEAVES: usize = 512;
 pub const MAX_CACHED_CONFIGS: usize = 1024;
+pub const MAX_CACHED_SESSIONS: usize = 1024;
 pub const MAX_CACHED_LEAF_BYTES: usize = 8 * 1024 * 1024;
 const CA_CERT_MODE: u32 = 0o644;
 const CA_KEY_MODE: u32 = 0o600;
@@ -66,11 +67,57 @@ struct ConfigCache {
     clock: u64,
 }
 
+struct HostSessionCache {
+    host: String,
+    shared: Arc<ServerSessionMemoryCache>,
+}
+
+impl HostSessionCache {
+    fn scoped(&self, key: &[u8]) -> Vec<u8> {
+        let mut scoped = Vec::with_capacity(self.host.len() + 1 + key.len());
+        scoped.extend_from_slice(self.host.as_bytes());
+        scoped.push(0);
+        scoped.extend_from_slice(key);
+        scoped
+    }
+}
+
+impl std::fmt::Debug for HostSessionCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostSessionCache")
+            .field("host", &self.host)
+            .finish()
+    }
+}
+
+impl StoresServerSessions for HostSessionCache {
+    fn put(&self, key: Vec<u8>, value: Vec<u8>) -> bool {
+        let key = self.scoped(&key);
+        self.shared.put(key, value)
+    }
+
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let key = self.scoped(key);
+        self.shared.get(&key)
+    }
+
+    fn take(&self, key: &[u8]) -> Option<Vec<u8>> {
+        let key = self.scoped(key);
+        self.shared.take(&key)
+    }
+
+    fn can_cache(&self) -> bool {
+        self.shared.can_cache()
+    }
+}
+
 pub struct CertStore {
     authority: CertAuthority,
     leaves: Mutex<HashMap<String, CachedLeaf>>,
     configs: Mutex<ConfigCache>,
     sessions: Mutex<HashMap<String, Arc<dyn StoresServerSessions>>>,
+    session_cache: Arc<ServerSessionMemoryCache>,
     leaf_signing: Option<Arc<dyn rustls::sign::SigningKey>>,
     flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     use_clock: AtomicU64,
@@ -89,6 +136,7 @@ impl CertStore {
             leaves: Mutex::new(HashMap::new()),
             configs: Mutex::new(ConfigCache::default()),
             sessions: Mutex::new(HashMap::new()),
+            session_cache: ServerSessionMemoryCache::new(MAX_CACHED_SESSIONS),
             leaf_signing,
             flights: Mutex::new(HashMap::new()),
             use_clock: AtomicU64::new(0),
@@ -347,7 +395,10 @@ impl CertStore {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let storage = sessions.entry(host.to_string()).or_insert_with(|| {
-            let store: Arc<dyn StoresServerSessions> = ServerSessionMemoryCache::new(256);
+            let store: Arc<dyn StoresServerSessions> = Arc::new(HostSessionCache {
+                host: host.to_string(),
+                shared: Arc::clone(&self.session_cache),
+            });
             store
         });
         Arc::clone(storage)

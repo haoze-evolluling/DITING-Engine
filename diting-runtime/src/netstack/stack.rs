@@ -56,6 +56,8 @@ pub struct Netstack {
     pub(super) limits: Limits,
     pub(super) tcp: BTreeMap<TcpKey, TcpFlow>,
     pub(super) udp: BTreeMap<u16, UdpBinding>,
+    pub(super) tcp_ready: VecDeque<TcpKey>,
+    pub(super) udp_ready: VecDeque<u16>,
     pub(super) datagrams: VecDeque<UdpDatagram>,
     pub(super) opened: VecDeque<TcpKey>,
     pub(super) expire_scratch: Vec<TcpKey>,
@@ -94,6 +96,8 @@ impl Netstack {
             limits,
             tcp: BTreeMap::new(),
             udp: BTreeMap::new(),
+            tcp_ready: VecDeque::new(),
+            udp_ready: VecDeque::new(),
             datagrams: VecDeque::new(),
             opened: VecDeque::new(),
             expire_scratch: Vec::new(),
@@ -205,16 +209,21 @@ impl Netstack {
                 let remote = IpEndpoint::new(src, repr.src_port);
                 let key = TcpKey::new(local, remote);
 
-                match self.tcp.get_mut(&key) {
+                let enqueue = match self.tcp.get_mut(&key) {
                     Some(flow) => {
                         flow.last_active = now;
                         flow.dirty = true;
+                        !std::mem::replace(&mut flow.queued, true)
                     }
                     None => {
                         if repr.control == TcpControl::Syn && repr.ack_number.is_none() {
                             self.open_tcp(key, now);
                         }
+                        false
                     }
+                };
+                if enqueue {
+                    self.tcp_ready.push_back(key);
                 }
             }
             IpProtocol::Udp => {

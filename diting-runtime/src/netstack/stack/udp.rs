@@ -43,7 +43,11 @@ impl Netstack {
     }
 
     pub(super) fn ensure_udp(&mut self, port: u16) {
-        if self.udp.contains_key(&port) {
+        if let Some(binding) = self.udp.get_mut(&port) {
+            if !binding.queued {
+                binding.queued = true;
+                self.udp_ready.push_back(port);
+            }
             return;
         }
         if self.udp.len() >= self.limits.max_udp_bindings {
@@ -75,18 +79,28 @@ impl Netstack {
                 port,
                 rx_bytes: 0,
                 tx_bytes: 0,
+                queued: true,
             },
         );
+        self.udp_ready.push_back(port);
         self.stats.udp_bound += 1;
     }
 
     pub(super) fn collect_udp(&mut self) {
+        let mut pending = std::mem::take(&mut self.udp_ready);
         let sockets = &mut self.sockets;
         let datagrams = &mut self.datagrams;
         let udp = &mut self.udp;
         let stats = &mut self.stats;
 
-        for binding in udp.values_mut() {
+        while let Some(port) = pending.pop_front() {
+            let Some(binding) = udp.get_mut(&port) else {
+                continue;
+            };
+            if !binding.queued {
+                continue;
+            }
+            binding.queued = false;
             let socket = sockets.get_mut::<udp::Socket>(binding.handle);
             while let Ok((payload, metadata)) = socket.recv() {
                 let Some(local_address) = metadata.local_address else {

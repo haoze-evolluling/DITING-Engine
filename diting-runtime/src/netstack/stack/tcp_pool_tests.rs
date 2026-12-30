@@ -47,6 +47,40 @@ fn recycled_sockets_are_reused_and_the_pool_stays_bounded() {
 }
 
 #[test]
+fn idle_and_gated_flows_leave_the_ready_queue_empty() {
+    let mut net = Netstack::new(Limits::default());
+    let key = key(9);
+    let now = Instant::from_millis(1);
+    net.ingress(
+        wire::emit_tcp(key.remote, key.local, 1000, None, TcpControl::Syn, &[]),
+        now,
+    );
+    net.poll(now);
+    let syn_ack = wire::parse_tcp(&net.take_egress().unwrap()).unwrap();
+    net.ingress(
+        wire::emit_tcp(
+            key.remote,
+            key.local,
+            1001,
+            Some(syn_ack.seq_number + 1),
+            TcpControl::None,
+            &[],
+        ),
+        now,
+    );
+    net.poll(now);
+    while net.take_egress().is_some() {}
+    net.poll(now);
+    assert!(net.tcp_ready.is_empty(), "idle flow is not rescanned");
+    net.set_upload_gate(&key, Arc::new(tokio::sync::Semaphore::new(0)));
+    net.poll(now);
+    assert!(
+        net.tcp_ready.is_empty(),
+        "idle flow with an upload gate is not rescanned"
+    );
+}
+
+#[test]
 fn collected_chunks_come_from_the_shared_pool() {
     let pool = Arc::new(BufferPool::new());
     let mut net = Netstack::with_pool(Limits::default(), Arc::clone(&pool));

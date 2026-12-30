@@ -32,6 +32,7 @@ pub struct TcpFlow {
     pub(crate) last_active: Instant,
     pub(crate) closed: bool,
     pub(crate) dirty: bool,
+    pub(crate) queued: bool,
     pub(crate) upload: Option<Arc<Semaphore>>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -52,6 +53,7 @@ impl TcpFlow {
             last_active: now,
             closed: false,
             dirty: true,
+            queued: false,
             upload: None,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -114,6 +116,10 @@ impl TcpFlow {
         self.buffered
     }
 
+    pub(crate) fn has_pending_output(&self) -> bool {
+        self.closed || self.buffered > 0 || (self.recv_closed && !self.eof_reported)
+    }
+
     pub fn socket_handle(&self) -> SocketHandle {
         self.handle
     }
@@ -124,6 +130,7 @@ pub(crate) struct UdpBinding {
     pub(crate) port: u16,
     pub(crate) rx_bytes: u64,
     pub(crate) tx_bytes: u64,
+    pub(crate) queued: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
