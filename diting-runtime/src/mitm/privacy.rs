@@ -1,3 +1,4 @@
+use diting_cosmetic_core::host::normalize_host;
 use http::uri::PathAndQuery;
 use http::Uri;
 use regex::Regex;
@@ -44,7 +45,7 @@ impl RemoveParamStore {
             .map_err(|error| format!("SetRemoveParamRules: invalid JSON: {error}"))?;
         let mut rules = Vec::new();
         for rule in raw {
-            let pattern = rule.pattern.trim().to_lowercase();
+            let pattern = normalize_pattern(&rule.pattern);
             if pattern.is_empty() || pattern.starts_with('~') {
                 continue;
             }
@@ -75,13 +76,12 @@ impl RemoveParamStore {
         if query.is_empty() || self.rules.is_empty() {
             return None;
         }
-        let host = host.to_ascii_lowercase();
+        let host = normalize_host(host);
         let path = uri.path();
-        let host_path = format!("{host}{path}");
         let applicable: Vec<&CompiledRule> = self
             .rules
             .iter()
-            .filter(|rule| pattern_matches(&rule.pattern, &host, &host_path))
+            .filter(|rule| pattern_matches(&rule.pattern, &host, path))
             .collect();
         if applicable.is_empty() {
             return None;
@@ -92,7 +92,9 @@ impl RemoveParamStore {
             if pair.is_empty() {
                 continue;
             }
-            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            let raw_key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            let decoded = decode_query_key(raw_key);
+            let key = decoded.as_deref().unwrap_or(raw_key);
             if applicable.iter().any(|rule| rule.matcher.matches(key)) {
                 removed = true;
                 continue;
@@ -124,27 +126,88 @@ impl ParamMatcher {
     }
 }
 
-fn pattern_matches(pattern: &str, host: &str, host_path: &str) -> bool {
-    if pattern == "*" {
-        return true;
+fn normalize_pattern(raw: &str) -> String {
+    let lowered =
+        diting_go_compat::text::go_lower(diting_go_compat::text::go_trim_space(raw)).into_owned();
+    match lowered.split_once('/') {
+        Some((host, rest)) => format!("{}/{rest}", normalize_host(host)),
+        None => normalize_host(&lowered),
     }
-    if pattern.contains('/') {
-        return host_path.starts_with(pattern);
-    }
+}
+
+fn host_matches(host: &str, pattern: &str) -> bool {
     host == pattern || host.ends_with(&format!(".{pattern}"))
 }
 
-fn glob_matches(pattern: &str, value: &str) -> bool {
-    let mut rest = value;
-    let mut segments = pattern.split('*');
-    let Some(first) = segments.next() else {
+fn pattern_matches(pattern: &str, host: &str, path: &str) -> bool {
+    if pattern == "*" {
         return true;
-    };
-    if !rest.starts_with(first) {
-        return false;
     }
-    rest = &rest[first.len()..];
-    for segment in segments {
+    if let Some((pattern_host, pattern_path)) = pattern.split_once('/') {
+        return host_matches(host, pattern_host) && path.starts_with(&format!("/{pattern_path}"));
+    }
+    host_matches(host, pattern)
+}
+
+fn decode_query_key(key: &str) -> Option<String> {
+    if !key.contains('%') && !key.contains('+') {
+        return None;
+    }
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' if index + 2 < bytes.len() => match (hex(bytes[index + 1]), hex(bytes[index + 2]))
+            {
+                (Some(high), Some(low)) => {
+                    out.push(high * 16 + low);
+                    index += 3;
+                }
+                _ => {
+                    out.push(b'%');
+                    index += 1;
+                }
+            },
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn glob_matches(pattern: &str, value: &str) -> bool {
+    let segments: Vec<&str> = pattern.split('*').collect();
+    if segments.len() == 1 {
+        return value == pattern;
+    }
+    let first = segments[0];
+    let Some(mut rest) = value.strip_prefix(first) else {
+        return false;
+    };
+    let last = segments[segments.len() - 1];
+    if !last.is_empty() {
+        let Some(prefix) = rest.strip_suffix(last) else {
+            return false;
+        };
+        rest = prefix;
+    }
+    for segment in &segments[1..segments.len() - 1] {
         if segment.is_empty() {
             continue;
         }
@@ -195,5 +258,91 @@ mod tests {
         assert!(store.rewrite(&yes, "example.com").is_some());
         let no: Uri = "https://example.com/other?x=1".parse().expect("uri");
         assert!(store.rewrite(&no, "example.com").is_none());
+    }
+
+    #[test]
+    fn path_patterns_require_a_host_label_boundary() {
+        let store = RemoveParamStore::from_json(r#"[{"pattern":"ample.com/ads","param":"x"}]"#)
+            .expect("valid payload");
+        let spoof: Uri = "https://example.com/ads?x=1".parse().expect("uri");
+        assert!(store.rewrite(&spoof, "example.com").is_none());
+
+        let store = RemoveParamStore::from_json(r#"[{"pattern":"example.com/ads","param":"x"}]"#)
+            .expect("valid payload");
+        let exact: Uri = "https://example.com/ads/p?x=1".parse().expect("uri");
+        assert!(store.rewrite(&exact, "example.com").is_some());
+        let subdomain: Uri = "https://cdn.example.com/ads?x=1".parse().expect("uri");
+        assert!(store.rewrite(&subdomain, "cdn.example.com").is_some());
+        let other: Uri = "https://example.com/other?x=1".parse().expect("uri");
+        assert!(store.rewrite(&other, "example.com").is_none());
+    }
+
+    #[test]
+    fn glob_parameters_are_anchored_at_both_ends() {
+        let store = RemoveParamStore::from_json(r#"[{"pattern":"example.com","param":"a*b"}]"#)
+            .expect("valid payload");
+        let yes: Uri = "https://example.com/p?aXXb=1&keep=2".parse().expect("uri");
+        assert_eq!(
+            store.rewrite(&yes, "example.com").unwrap().to_string(),
+            "https://example.com/p?keep=2"
+        );
+        let no: Uri = "https://example.com/p?aXXbzzz=1&keep=2"
+            .parse()
+            .expect("uri");
+        assert!(store.rewrite(&no, "example.com").is_none());
+    }
+
+    #[test]
+    fn encoded_query_keys_are_decoded_before_matching() {
+        let store =
+            RemoveParamStore::from_json(r#"[{"pattern":"example.com","param":"utm_source"}]"#)
+                .expect("valid payload");
+        let uri: Uri = "https://example.com/p?utm%5Fsource=x&keep=1"
+            .parse()
+            .expect("uri");
+        assert_eq!(
+            store.rewrite(&uri, "example.com").unwrap().to_string(),
+            "https://example.com/p?keep=1"
+        );
+        let store =
+            RemoveParamStore::from_json(r#"[{"pattern":"example.com","param":"utm source"}]"#)
+                .expect("valid payload");
+        let uri: Uri = "https://example.com/p?utm+source=x&keep=1"
+            .parse()
+            .expect("uri");
+        assert_eq!(
+            store.rewrite(&uri, "example.com").unwrap().to_string(),
+            "https://example.com/p?keep=1"
+        );
+    }
+
+    #[test]
+    fn configured_patterns_are_normalized() {
+        let store = RemoveParamStore::from_json(
+            r#"[{"pattern":"Example.COM.","param":"utm_source"},
+                {"pattern":"Example.COM./ads","param":"fbclid"}]"#,
+        )
+        .expect("valid payload");
+        let host: Uri = "https://example.com/p?utm_source=x&keep=1"
+            .parse()
+            .expect("uri");
+        assert_eq!(
+            store.rewrite(&host, "example.com").unwrap().to_string(),
+            "https://example.com/p?keep=1"
+        );
+        let dotted: Uri = "https://example.com./p?utm_source=x&keep=1"
+            .parse()
+            .expect("uri");
+        assert_eq!(
+            store.rewrite(&dotted, "example.com.").unwrap().to_string(),
+            "https://example.com./p?keep=1"
+        );
+        let path: Uri = "https://sub.example.com/ads?fbclid=y&keep=1"
+            .parse()
+            .expect("uri");
+        assert_eq!(
+            store.rewrite(&path, "sub.example.com").unwrap().to_string(),
+            "https://sub.example.com/ads?keep=1"
+        );
     }
 }

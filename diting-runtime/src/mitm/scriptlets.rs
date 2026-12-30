@@ -122,12 +122,7 @@ impl ScriptletStore {
         Ok(ScriptletStore::new(
             raw.into_iter()
                 .map(|rule| ScriptletRule {
-                    domains: rule
-                        .domains
-                        .into_iter()
-                        .map(|domain| domain.trim().to_lowercase())
-                        .filter(|domain| !domain.is_empty())
-                        .collect(),
+                    domains: rule.domains,
                     name: rule.name.trim().to_string(),
                     args: rule.args,
                     exception: rule.is_exception,
@@ -138,7 +133,12 @@ impl ScriptletStore {
 
     pub fn new(rules: Vec<ScriptletRule>) -> ScriptletStore {
         let mut store = ScriptletStore::default();
-        for rule in rules {
+        for mut rule in rules {
+            rule.domains = rule
+                .domains
+                .iter()
+                .filter_map(|domain| normalize_scriptlet_domain(domain))
+                .collect();
             let positive: Vec<&String> = rule
                 .domains
                 .iter()
@@ -258,6 +258,16 @@ fn domain_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
+fn normalize_scriptlet_domain(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('~') {
+        let host = normalize_host(rest);
+        return (!host.is_empty()).then(|| format!("~{host}"));
+    }
+    let host = normalize_host(trimmed);
+    (!host.is_empty()).then_some(host)
+}
+
 fn negated_for(rule: &ScriptletRule, host: &str) -> bool {
     rule.domains.iter().any(|domain| {
         domain
@@ -327,5 +337,20 @@ mod tests {
             scriptlet_tag("a.example.com:443", "local.test"),
             r#"<script src="https://local.test/scriptlets.js?h=a.example.com"></script>"#
         );
+    }
+
+    #[test]
+    fn scriptlet_domains_are_normalized() {
+        let store = ScriptletStore::from_json(
+            r#"[{"domains":["Example.COM."],"name":"set-constant","args":["foo","false"],"isException":false},
+                {"domains":["Example.COM.","~Safe.Example.COM."],"name":"noeval","args":[],"isException":false}]"#,
+        )
+        .expect("valid payload");
+        let ads = store.invocations_js("ads.example.com");
+        assert!(ads.contains("set-constant"), "{ads}");
+        assert!(ads.contains("noeval"), "{ads}");
+        let safe = store.invocations_js("safe.example.com");
+        assert!(safe.contains("set-constant"), "{safe}");
+        assert!(!safe.contains("noeval"), "{safe}");
     }
 }

@@ -139,6 +139,46 @@ async fn http_html_response_is_injected_too() {
 }
 
 #[tokio::test]
+async fn injected_html_responses_drop_stale_validators() {
+    let authority = TestAuthority::new();
+    let engine = Arc::new(Engine::new());
+    let (_dir, _ca_pem) = start_mitm(&engine, &authority, "inject-validators");
+    cosmetic_rules(&engine);
+
+    let origin = Origin::start_plain(OriginMode::Http(
+        HttpReply::html("<html><head></head><body>x</body></html>")
+            .header("ETag", "\"abc\"")
+            .header("Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT")
+            .header("Content-MD5", "1B2M2Y8AsgTpgAmY7PhCfg==")
+            .header("Digest", "md5=1B2M2Y8AsgTpgAmY7PhCfg=="),
+    ))
+    .await;
+    let mut harness = Harness::start(Arc::clone(&engine), key_for(origin.addr, 40005), TEST_APP);
+    let mut client = harness.client();
+    client
+        .write_all(&http_get("example.test", "/page", "text/html"))
+        .await
+        .expect("write the request");
+    let response = ResponseReader::new()
+        .read(&mut client)
+        .await
+        .expect("read the response");
+    assert_eq!(response.status, 200);
+    assert!(
+        response.body_text().contains("cosmetic.css?h=example.test"),
+        "{}",
+        response.body_text()
+    );
+    for header in ["etag", "last-modified", "content-md5", "digest"] {
+        assert!(
+            response.header(header).is_none(),
+            "{header} must be dropped after injection: {:?}",
+            response.headers
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_local_asset_host_answers_without_touching_an_upstream() {
     let authority = TestAuthority::new();
     let engine = Arc::new(Engine::new());
@@ -167,6 +207,16 @@ async fn the_local_asset_host_answers_without_touching_an_upstream() {
     assert_eq!(
         response.header("content-type"),
         Some("text/css; charset=utf-8")
+    );
+    assert_eq!(
+        response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .count(),
+        1,
+        "the asset response must carry a single Content-Type: {:?}",
+        response.headers
     );
     let css = response.body_text();
     assert!(css.contains("#ad { display: none !important; }"), "{css}");

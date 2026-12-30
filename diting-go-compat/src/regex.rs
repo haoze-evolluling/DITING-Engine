@@ -4,10 +4,34 @@ const ASCII_DIGIT: &str = "[0-9]";
 const ASCII_WORD: &str = "[0-9A-Za-z_]";
 const ASCII_SPACE: &str = "[\\t\\n\\f\\r ]";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NegatedShorthand {
+    Digit,
+    Word,
+    Space,
+}
+
+impl NegatedShorthand {
+    fn positive(self) -> &'static str {
+        match self {
+            NegatedShorthand::Digit => "[0-9]",
+            NegatedShorthand::Word => "[0-9A-Za-z_]",
+            NegatedShorthand::Space => "[\\t\\n\\f\\r ]",
+        }
+    }
+
+    fn negated(self) -> &'static str {
+        match self {
+            NegatedShorthand::Digit => "[^0-9]",
+            NegatedShorthand::Word => "[^0-9A-Za-z_]",
+            NegatedShorthand::Space => "[^\\t\\n\\f\\r ]",
+        }
+    }
+}
+
 pub fn translate(pattern: &str) -> String {
     let mut out = String::with_capacity(pattern.len() + 8);
     let mut chars = pattern.chars().peekable();
-    let mut in_class = false;
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
@@ -16,65 +40,159 @@ pub fn translate(pattern: &str) -> String {
                     break;
                 };
                 match next {
-                    'd' => out.push_str(if in_class { "0-9" } else { ASCII_DIGIT }),
-                    'D' => out.push_str(if in_class { "\\D" } else { "[^0-9]" }),
-                    'w' => out.push_str(if in_class { "0-9A-Za-z_" } else { ASCII_WORD }),
-                    'W' => out.push_str(if in_class { "\\W" } else { "[^0-9A-Za-z_]" }),
-                    's' => out.push_str(if in_class {
-                        "\\t\\n\\f\\r "
-                    } else {
-                        ASCII_SPACE
-                    }),
-                    'S' => out.push_str(if in_class { "\\S" } else { "[^\\t\\n\\f\\r ]" }),
-                    'b' => out.push_str(if in_class { "\\x08" } else { "(?-u:\\b)" }),
-                    'p' | 'P' => {
-                        if chars.peek() == Some(&'{') {
-                            chars.next();
-                            if next == 'p' && chars.peek() == Some(&'^') {
-                                chars.next();
-                                out.push_str("\\P{");
-                            } else {
-                                out.push('\\');
-                                out.push(next);
-                                out.push('{');
-                            }
-                            continue;
-                        }
-                        let Some(name) = chars.next() else {
-                            out.push('\\');
-                            out.push(next);
-                            continue;
-                        };
-                        out.push('\\');
-                        out.push(next);
-                        out.push('{');
-                        out.push(name);
-                        out.push('}');
-                    }
+                    'd' => out.push_str(ASCII_DIGIT),
+                    'D' => out.push_str("[^0-9]"),
+                    'w' => out.push_str(ASCII_WORD),
+                    'W' => out.push_str("[^0-9A-Za-z_]"),
+                    's' => out.push_str(ASCII_SPACE),
+                    'S' => out.push_str("[^\\t\\n\\f\\r ]"),
+                    'b' => out.push_str("(?-u:\\b)"),
+                    'p' | 'P' => translate_unicode_escape(next, &mut chars, &mut out),
                     other => {
                         out.push('\\');
                         out.push(other);
                     }
                 }
             }
-            '[' if !in_class => {
-                in_class = true;
-                out.push('[');
-                if chars.peek() == Some(&'^') {
-                    out.push(chars.next().unwrap_or('^'));
-                }
-                if chars.peek() == Some(&']') {
-                    out.push(chars.next().unwrap_or(']'));
-                }
-            }
-            ']' if in_class => {
-                in_class = false;
-                out.push(']');
-            }
+            '[' => translate_class(&mut chars, &mut out),
             other => out.push(other),
         }
     }
     out
+}
+
+fn translate_unicode_escape(
+    next: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    out: &mut String,
+) {
+    if chars.peek() == Some(&'{') {
+        chars.next();
+        if next == 'p' && chars.peek() == Some(&'^') {
+            chars.next();
+            out.push_str("\\P{");
+        } else {
+            out.push('\\');
+            out.push(next);
+            out.push('{');
+        }
+        return;
+    }
+    let Some(name) = chars.next() else {
+        out.push('\\');
+        out.push(next);
+        return;
+    };
+    out.push('\\');
+    out.push(next);
+    out.push('{');
+    out.push(name);
+    out.push('}');
+}
+
+fn translate_class(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, out: &mut String) {
+    let negated = if chars.peek() == Some(&'^') {
+        chars.next();
+        true
+    } else {
+        false
+    };
+    let mut positive = String::new();
+    let mut negatives: Vec<NegatedShorthand> = Vec::new();
+    if chars.peek() == Some(&']') {
+        chars.next();
+        positive.push(']');
+    }
+    let mut closed = false;
+    while let Some(c) = chars.next() {
+        match c {
+            ']' => {
+                closed = true;
+                break;
+            }
+            '\\' => {
+                let Some(next) = chars.next() else {
+                    positive.push('\\');
+                    break;
+                };
+                match next {
+                    'd' => positive.push_str("0-9"),
+                    'D' => push_negative(&mut negatives, NegatedShorthand::Digit),
+                    'w' => positive.push_str("0-9A-Za-z_"),
+                    'W' => push_negative(&mut negatives, NegatedShorthand::Word),
+                    's' => positive.push_str("\\t\\n\\f\\r "),
+                    'S' => push_negative(&mut negatives, NegatedShorthand::Space),
+                    'b' => positive.push_str("\\x08"),
+                    'p' | 'P' => translate_unicode_escape(next, chars, &mut positive),
+                    other => {
+                        positive.push('\\');
+                        positive.push(other);
+                    }
+                }
+            }
+            '[' if chars.peek() == Some(&':') => {
+                positive.push_str("[:");
+                chars.next();
+                while let Some(inner) = chars.next() {
+                    positive.push(inner);
+                    if inner == ':' && chars.peek() == Some(&']') {
+                        positive.push(']');
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            other => positive.push(other),
+        }
+    }
+    if negatives.is_empty() {
+        out.push('[');
+        if negated {
+            out.push('^');
+        }
+        out.push_str(&positive);
+        if closed {
+            out.push(']');
+        }
+        return;
+    }
+    let mut terms: Vec<String> = Vec::new();
+    if !positive.is_empty() {
+        if negated {
+            terms.push(format!("[^{positive}]"));
+        } else {
+            terms.push(format!("[{positive}]"));
+        }
+    }
+    for negative in negatives {
+        if negated {
+            terms.push(negative.positive().to_string());
+        } else {
+            terms.push(negative.negated().to_string());
+        }
+    }
+    match terms.len() {
+        1 => out.push_str(&terms[0]),
+        _ if negated => {
+            let mut iter = terms.into_iter();
+            let mut expr = iter.next().unwrap_or_default();
+            for term in iter {
+                expr = format!("[{expr}&&{term}]");
+            }
+            out.push_str(&expr);
+        }
+        _ => {
+            out.push_str("(?:");
+            out.push_str(&terms.join("|"));
+            out.push(')');
+        }
+    }
+}
+
+fn push_negative(negatives: &mut Vec<NegatedShorthand>, shorthand: NegatedShorthand) {
+    if !negatives.contains(&shorthand) {
+        negatives.push(shorthand);
+    }
 }
 
 fn top_level_alternation(pattern: &str) -> bool {
@@ -191,6 +309,35 @@ mod tests {
     fn ascii_shorthands_really_are_ascii() {
         assert!(!matches("^\\d+$", "\u{0661}"));
         assert!(matches("^s+$", "\u{017F}"));
+    }
+
+    #[test]
+    fn negated_shorthands_inside_classes_stay_ascii() {
+        assert_eq!(translate("[\\D]"), "[^0-9]");
+        assert_eq!(translate("[\\W]"), "[^0-9A-Za-z_]");
+        assert_eq!(translate("[\\S]"), "[^\\t\\n\\f\\r ]");
+        assert_eq!(translate("[^\\D]"), "[0-9]");
+        assert_eq!(translate("[a\\D]"), "(?:[a]|[^0-9])");
+        assert_eq!(translate("[^5\\D]"), "[[^5]&&[0-9]]");
+        assert!(matches("^[\\D]$", "a"));
+        assert!(!matches("^[\\D]$", "5"));
+        assert!(matches("^[\\D]$", "\u{0661}"));
+        assert!(matches("^[\\W]$", "\u{0661}"));
+        assert!(matches("^[\\S]$", "\u{00A0}"));
+        assert!(matches("^[^\\D]$", "5"));
+        assert!(!matches("^[^\\D]$", "a"));
+        assert!(!matches("^[^\\D]$", "\u{0661}"));
+        assert!(matches("^[a\\D]+$", "ab"));
+        assert!(!matches("^[a\\D]+$", "a5"));
+        assert!(matches("^[^5\\D]+$", "6"));
+        assert!(!matches("^[^5\\D]+$", "5"));
+        assert!(!matches("^[^5\\D]+$", "a"));
+        assert!(matches("^[^\\D\\W]+$", "123"));
+        assert!(!matches("^[^\\D\\W]+$", "a"));
+        assert!(matches("^[\\D\\W]+$", "a"));
+        assert!(!matches("^[^\\D\\S]$", "a"));
+        assert!(!matches("^[^\\D\\S]$", "5"));
+        assert!(matches("^[[:alpha:]\\D]+$", "ab"));
     }
 
     #[test]

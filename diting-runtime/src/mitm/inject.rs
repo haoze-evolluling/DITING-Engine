@@ -127,6 +127,12 @@ pub async fn inject_html_limited(
     parts.headers.remove(http::header::TRANSFER_ENCODING);
     parts.headers.remove("content-security-policy");
     parts.headers.remove("content-security-policy-report-only");
+    parts.headers.remove(http::header::ETAG);
+    parts.headers.remove(http::header::LAST_MODIFIED);
+    parts.headers.remove("content-md5");
+    parts.headers.remove("digest");
+    parts.headers.remove("content-digest");
+    parts.headers.remove("repr-digest");
 
     let reader = InjectingReader::with_limit(
         reader,

@@ -52,6 +52,7 @@ pub fn asset_response_with_snapshot(
     let headers: Vec<(&str, String)> = response
         .headers
         .iter()
+        .filter(|(name, _)| !name.eq_ignore_ascii_case(http::header::CONTENT_TYPE.as_str()))
         .map(|(name, value)| (*name, value.clone()))
         .collect();
     full_response(

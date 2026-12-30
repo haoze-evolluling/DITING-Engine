@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
-use diting_cosmetic_core::{DomainRules, RuleSet, Rules};
+use diting_cosmetic_core::{normalize_host, DomainRules, RuleSet, Rules};
 use diting_request_core::match_rule;
 use diting_request_core::rule_index::RuleIndex;
 use diting_request_core::rules::{normalize_all, Rule};
@@ -365,23 +365,23 @@ fn compile_cosmetic(payload: &str) -> RuleSet {
         domains: HashMap<String, RawDomain>,
     }
     match serde_json::from_str::<RawRules>(payload) {
-        Ok(raw) => RuleSet::Loaded(Rules {
-            global_hide: raw.global_hide,
-            global_exception: raw.global_exception,
-            domains: raw
-                .domains
-                .into_iter()
-                .map(|(host, rules)| {
-                    (
-                        host,
-                        DomainRules {
-                            hide: rules.hide,
-                            exception: rules.exception,
-                        },
-                    )
-                })
-                .collect(),
-        }),
+        Ok(raw) => {
+            let mut domains: HashMap<String, DomainRules> = HashMap::new();
+            for (host, rules) in raw.domains {
+                let host = normalize_host(&host);
+                if host.is_empty() {
+                    continue;
+                }
+                let entry = domains.entry(host).or_default();
+                entry.hide.extend(rules.hide);
+                entry.exception.extend(rules.exception);
+            }
+            RuleSet::Loaded(Rules {
+                global_hide: raw.global_hide,
+                global_exception: raw.global_exception,
+                domains,
+            })
+        }
         Err(_) => RuleSet::Invalid,
     }
 }
@@ -413,6 +413,20 @@ mod tests {
             css.contains(".banner { display: none !important; }"),
             "{css}"
         );
+    }
+
+    #[test]
+    fn cosmetic_domain_keys_are_normalized_and_merged() {
+        let settings = MitmSettings::new();
+        settings.set_cosmetic_rules(
+            r##"{"domains":{"Example.COM.":{"hide":[".banner"]},"example.com":{"hide":[".ad"]}}}"##,
+        );
+        let css = settings.cosmetic().render("ads.example.com");
+        assert!(
+            css.contains(".banner { display: none !important; }"),
+            "{css}"
+        );
+        assert!(css.contains(".ad { display: none !important; }"), "{css}");
     }
 
     #[test]
