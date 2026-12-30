@@ -103,7 +103,7 @@ fn the_legacy_ca_still_loads() {
 }
 
 #[test]
-fn leaves_from_the_legacy_ca_carry_the_old_sans() {
+fn leaves_from_the_legacy_ca_use_exact_sans() {
     let info = info();
     let pinned_now: i64 = info["ca_not_after"].parse::<i64>().unwrap() - 86_400;
     let authority = CertAuthority::load(&read("legacy_ca.crt"), &read("legacy_ca.key"), pinned_now)

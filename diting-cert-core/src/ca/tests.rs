@@ -137,7 +137,7 @@ fn issued_leaf_matches_the_old_template() {
         "crypto/x509 writes a non-critical EKU"
     );
 
-    assert_eq!(san_names(&cert), vec!["www.example.com", "*.example.com"]);
+    assert_eq!(san_names(&cert), vec!["www.example.com"]);
 
     let aki: AuthorityKeyIdentifier = extension(&cert).expect("authority key identifier");
     let ca_ski: SubjectKeyIdentifier =
@@ -174,23 +174,24 @@ fn the_chain_holds_the_leaf_then_the_ca() {
 }
 
 #[test]
-fn the_leaf_key_is_shared_and_reloads() {
+fn each_leaf_gets_its_own_key_and_reloads() {
     let authority = authority();
     let first = authority.issue("a.example.com", NOW).expect("issue");
     let second = authority.issue("b.example.com", NOW).expect("issue");
-    assert_eq!(first.key_pem, second.key_pem);
+    assert_ne!(first.key_pem, second.key_pem);
 
-    let first_cert = certificate(&first.chain_pem);
-    let key_block = pem::decode(&first.key_pem).expect("key PEM");
-    let secret = SecretKey::from_sec1_der(&key_block.der).expect("SEC1 key");
-    assert_eq!(
-        first_cert
-            .tbs_certificate()
-            .subject_public_key_info()
-            .subject_public_key
-            .raw_bytes(),
-        secret.public_key().to_sec1_point(false).as_bytes()
-    );
+    for issued in [&first, &second] {
+        let cert = certificate(&issued.chain_pem);
+        let key_block = pem::decode(&issued.key_pem).expect("key PEM");
+        let secret = SecretKey::from_sec1_der(&key_block.der).expect("SEC1 key");
+        assert_eq!(
+            cert.tbs_certificate()
+                .subject_public_key_info()
+                .subject_public_key
+                .raw_bytes(),
+            secret.public_key().to_sec1_point(false).as_bytes()
+        );
+    }
 
     assert_eq!(
         load_error(CertAuthority::load(authority.ca_pem(), &first.key_pem, NOW)),
@@ -199,7 +200,7 @@ fn the_leaf_key_is_shared_and_reloads() {
 }
 
 #[test]
-fn dns_names_follow_the_old_wildcard_rule() {
+fn dns_names_cover_only_the_requested_host() {
     let names = |host: &str| {
         ca_dns_names(host)
             .unwrap()
@@ -212,14 +213,8 @@ fn dns_names_follow_the_old_wildcard_rule() {
     };
     assert_eq!(names("example.com"), vec!["example.com"]);
     assert_eq!(names("localhost"), vec!["localhost"]);
-    assert_eq!(
-        names("www.example.com"),
-        vec!["www.example.com", "*.example.com"]
-    );
-    assert_eq!(
-        names("a.b.example.com"),
-        vec!["a.b.example.com", "*.b.example.com"]
-    );
+    assert_eq!(names("www.example.com"), vec!["www.example.com"]);
+    assert_eq!(names("a.b.example.com"), vec!["a.b.example.com"]);
     assert!(ca_dns_names("例子.example").is_err());
 }
 
@@ -370,12 +365,11 @@ fn time_before_the_epoch_is_refused() {
 }
 
 #[test]
-fn leaves_share_the_leaf_key_and_can_carry_policy_oids() {
+fn leaves_use_independent_keys_and_can_carry_policy_oids() {
     let authority = authority();
     let first = authority.issue("a.example.com", NOW).expect("issue a");
     let second = authority.issue("b.example.com", NOW).expect("issue b");
-    assert_eq!(first.key_pem, second.key_pem);
-    assert_eq!(first.key_pem, authority.leaf_key_pem().expect("leaf key"));
+    assert_ne!(first.key_pem, second.key_pem);
     let ev = authority
         .issue_with_policies("ev.example.com", NOW, &["2.23.140.1.1"])
         .expect("issue ev");

@@ -15,7 +15,7 @@ leaf_chain	2
 leaf_not_before_offset	-3600
 leaf_not_after_offset	86400
 leaf_key_der_len	121
-san.www.example.com	www.example.com	www.example.com,*.example.com
-san.a.b.example.com	a.b.example.com	a.b.example.com,*.b.example.com
+san.www.example.com	www.example.com	www.example.com
+san.a.b.example.com	a.b.example.com	a.b.example.com
 san.localhost	localhost	localhost
 san.example.com	example.com	example.com

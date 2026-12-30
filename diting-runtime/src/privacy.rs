@@ -2,34 +2,8 @@ use std::net::IpAddr;
 
 pub fn is_private_or_loopback(text: &str) -> bool {
     match text.trim().parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => {
-            let octets = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        }
-        Ok(IpAddr::V6(v6)) => {
-            if v6.is_loopback() || v6.is_unspecified() {
-                return true;
-            }
-            let segments = v6.segments();
-            let unique_local = (segments[0] & 0xfe00) == 0xfc00;
-            let link_local = (segments[0] & 0xffc0) == 0xfe80;
-            if unique_local || link_local {
-                return true;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                let octets = v4.octets();
-                return v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || (octets[0] == 100 && (64..=127).contains(&octets[1]));
-            }
-            false
-        }
+        Ok(IpAddr::V4(v4)) => diting_gate_core::ipclass::is_loopback_or_internal(&v4.octets()),
+        Ok(IpAddr::V6(v6)) => diting_gate_core::ipclass::is_loopback_or_internal(&v6.octets()),
         Err(_) => false,
     }
 }
@@ -52,10 +26,28 @@ mod tests {
             "169.254.0.1",
             "100.64.0.1",
             "0.0.0.0",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.255",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
             "::1",
             "fc00::1",
             "fe80::1",
             "::ffff:192.168.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::7f00:1",
+            "::7f00:1",
+            "::a00:1",
+            "2002:7f00:1::",
+            "2002:a00:1::",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
         ] {
             assert!(is_private_or_loopback(ip), "{ip} should be private");
         }
@@ -63,7 +55,14 @@ mod tests {
 
     #[test]
     fn public_addresses_pass() {
-        for ip in ["1.1.1.1", "8.8.8.8", "2606:4700::1111", "100.63.0.1"] {
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "2606:4700::1111",
+            "100.63.0.1",
+            "64:ff9b::808:808",
+            "2002:808:808::",
+        ] {
             assert!(!is_private_or_loopback(ip), "{ip} should be public");
         }
     }

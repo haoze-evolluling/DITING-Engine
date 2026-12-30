@@ -118,7 +118,6 @@ pub struct CertStore {
     configs: Mutex<ConfigCache>,
     sessions: Mutex<HashMap<String, Arc<dyn StoresServerSessions>>>,
     session_cache: Arc<ServerSessionMemoryCache>,
-    leaf_signing: Option<Arc<dyn rustls::sign::SigningKey>>,
     flights: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     use_clock: AtomicU64,
     minted: Mutex<u64>,
@@ -126,18 +125,12 @@ pub struct CertStore {
 
 impl CertStore {
     pub fn new(authority: CertAuthority) -> CertStore {
-        let leaf_signing = authority
-            .leaf_key_pem()
-            .ok()
-            .and_then(|pem| parse_key(&pem).ok())
-            .and_then(|key| ring::sign::any_ecdsa_type(&key).ok());
         CertStore {
             authority,
             leaves: Mutex::new(HashMap::new()),
             configs: Mutex::new(ConfigCache::default()),
             sessions: Mutex::new(HashMap::new()),
             session_cache: ServerSessionMemoryCache::new(MAX_CACHED_SESSIONS),
-            leaf_signing,
             flights: Mutex::new(HashMap::new()),
             use_clock: AtomicU64::new(0),
             minted: Mutex::new(0),
@@ -273,7 +266,7 @@ impl CertStore {
             }
         };
         let not_after_unix = issued.not_after_unix;
-        let key = match certified_key(&issued, self.leaf_signing.as_ref()) {
+        let key = match certified_key(&issued) {
             Ok(key) => Arc::new(key),
             Err(error) => {
                 drop(_flight);
@@ -605,22 +598,14 @@ fn set_mode(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn set_mode(_path: &Path, _mode: u32) {}
 
-fn certified_key(
-    issued: &IssuedLeaf,
-    shared: Option<&Arc<dyn rustls::sign::SigningKey>>,
-) -> Result<CertifiedKey, String> {
+fn certified_key(issued: &IssuedLeaf) -> Result<CertifiedKey, String> {
     let chain = parse_certs(&issued.chain_pem)?;
     if chain.is_empty() {
         return Err("minted chain is empty".to_string());
     }
-    let signing = match shared {
-        Some(signing) => Arc::clone(signing),
-        None => {
-            let key = parse_key(&issued.key_pem)?;
-            ring::sign::any_ecdsa_type(&key)
-                .map_err(|error| format!("minted leaf key is not usable for signing: {error}"))?
-        }
-    };
+    let key = parse_key(&issued.key_pem)?;
+    let signing = ring::sign::any_ecdsa_type(&key)
+        .map_err(|error| format!("minted leaf key is not usable for signing: {error}"))?;
     Ok(CertifiedKey::new(chain, signing))
 }
 

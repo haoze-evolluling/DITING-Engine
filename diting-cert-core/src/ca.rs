@@ -44,7 +44,6 @@ pub struct CertAuthority {
     ca_subject: Name,
     ca_spki: SubjectPublicKeyInfo,
     ca_signing: SigningKey,
-    leaf_secret: SecretKey,
 }
 
 pub struct GeneratedCa {
@@ -97,9 +96,7 @@ impl CertAuthority {
             .map_err(|err| format!("create CA cert: {err}"))?;
 
         let ca_key_pem = sec1_pem(&ca_secret)?;
-        let leaf_secret =
-            SecretKey::try_generate().map_err(|err| format!("create CA cert: {err}"))?;
-        let authority = CertAuthority::new(ca_cert, ca_signing, ca_spki, leaf_secret)?;
+        let authority = CertAuthority::new(ca_cert, ca_signing, ca_spki)?;
         Ok(GeneratedCa {
             authority,
             ca_key_pem,
@@ -148,9 +145,7 @@ impl CertAuthority {
 
         let ca_signing = SigningKey::from(&ca_secret);
         let ca_spki = subject_public_key_info.clone();
-        let leaf_secret =
-            SecretKey::try_generate().map_err(|err| format!("parse CA key: {err}"))?;
-        CertAuthority::new(ca_cert, ca_signing, ca_spki, leaf_secret)
+        CertAuthority::new(ca_cert, ca_signing, ca_spki)
     }
 
     pub fn issue(&self, host: &str, now_unix: i64) -> Result<IssuedLeaf, String> {
@@ -169,8 +164,10 @@ impl CertAuthority {
         let not_after_unix = now_unix
             .checked_add(LEAF_VALIDITY_AFTER_SECS)
             .ok_or_else(|| format!("sign leaf cert for {host}: time overflows"))?;
+        let leaf_secret =
+            SecretKey::try_generate().map_err(|err| format!("sign leaf cert for {host}: {err}"))?;
         let leaf_spki =
-            SubjectPublicKeyInfo::from_key(SigningKey::from(&self.leaf_secret).verifying_key())
+            SubjectPublicKeyInfo::from_key(SigningKey::from(&leaf_secret).verifying_key())
                 .map_err(|err| format!("sign leaf cert for {host}: {err}"))?;
         let dns_names =
             dns_names(host).map_err(|err| format!("sign leaf cert for {host}: {err}"))?;
@@ -242,14 +239,9 @@ impl CertAuthority {
         chain_pem.push_str(&self.ca_cert_pem);
         Ok(IssuedLeaf {
             chain_pem,
-            key_pem: sec1_pem(&self.leaf_secret)?,
+            key_pem: sec1_pem(&leaf_secret)?,
             not_after_unix,
         })
-    }
-
-    /// PEM of the shared leaf key used to sign every leaf certificate.
-    pub fn leaf_key_pem(&self) -> Result<String, String> {
-        sec1_pem(&self.leaf_secret)
     }
 
     pub fn ca_pem(&self) -> &str {
@@ -268,7 +260,6 @@ impl CertAuthority {
         ca_cert: Certificate,
         ca_signing: SigningKey,
         ca_spki: SubjectPublicKeyInfo,
-        leaf_secret: SecretKey,
     ) -> Result<Self, String> {
         let ca_cert_der = ca_cert
             .to_der()
@@ -282,7 +273,6 @@ impl CertAuthority {
             ca_subject,
             ca_spki,
             ca_signing,
-            leaf_secret,
         })
     }
 }
@@ -291,19 +281,10 @@ pub fn dns_names(host: &str) -> Result<GeneralNames, String> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![GeneralName::from(ip)]);
     }
-    let mut names = Vec::with_capacity(2);
-    names.push(GeneralName::DnsName(Ia5String::new(host).map_err(
-        |_| format!("{host:?} cannot be encoded as an IA5String"),
-    )?));
-    if let Some((_, rest)) = host.split_once('.') {
-        if rest.contains('.') {
-            let wildcard = format!("*.{rest}");
-            names.push(GeneralName::DnsName(Ia5String::new(&wildcard).map_err(
-                |_| format!("{wildcard:?} cannot be encoded as an IA5String"),
-            )?));
-        }
-    }
-    Ok(names)
+    let name = GeneralName::DnsName(
+        Ia5String::new(host).map_err(|_| format!("{host:?} cannot be encoded as an IA5String"))?,
+    );
+    Ok(vec![name])
 }
 
 struct NonCriticalExtendedKeyUsage(ExtendedKeyUsage);

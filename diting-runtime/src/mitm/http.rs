@@ -351,6 +351,9 @@ pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
         "connection",
         "proxy-connection",
         "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "trailer",
         "transfer-encoding",
         "upgrade",
     ] {
@@ -449,6 +452,20 @@ mod tests {
         strip_hop_by_hop(&mut headers);
         assert!(headers.get("x-hop").is_none());
         assert_eq!(headers.get("te").unwrap(), "trailers");
+    }
+
+    #[test]
+    fn proxy_credentials_and_trailer_headers_are_dropped() {
+        let mut headers = HeaderMap::new();
+        headers.insert("proxy-authorization", "Basic c2VjcmV0".parse().unwrap());
+        headers.insert("proxy-authenticate", "Basic realm=\"x\"".parse().unwrap());
+        headers.insert("trailer", "x-checksum".parse().unwrap());
+        headers.insert(http::header::HOST, "example.test".parse().unwrap());
+        strip_hop_by_hop(&mut headers);
+        assert!(headers.get("proxy-authorization").is_none());
+        assert!(headers.get("proxy-authenticate").is_none());
+        assert!(headers.get("trailer").is_none());
+        assert_eq!(headers.get(http::header::HOST).unwrap(), "example.test");
     }
 
     #[test]

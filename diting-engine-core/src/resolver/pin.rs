@@ -123,7 +123,6 @@ impl ServerCertVerifier for PinnedVerifier {
                     "certificate pin mismatch for {host}"
                 )));
             }
-            return Ok(ServerCertVerified::assertion());
         }
         self.inner
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
@@ -206,5 +205,115 @@ mod tests {
             .insert("DNS.Google.", &"00".repeat(32))
             .expect("valid pin");
         assert!(store.get("dns.google").is_some());
+    }
+
+    const NOW: i64 = 1_794_052_800;
+
+    fn parse_certs(pem: &str) -> Vec<CertificateDer<'static>> {
+        rustls_pemfile::certs(&mut std::io::BufReader::new(pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .expect("parse certificates")
+    }
+
+    fn build_verifier(roots: rustls::RootCertStore, pins: PinStore) -> PinnedVerifier {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .expect("webpki verifier");
+        PinnedVerifier {
+            inner,
+            pins: Arc::new(pins),
+        }
+    }
+
+    fn pinned_store(host: &str, leaf: &CertificateDer<'_>) -> PinStore {
+        let mut store = PinStore::default();
+        store.insert_hash(
+            host,
+            certificate_pin(leaf.as_ref()).expect("leaf certificate pin"),
+        );
+        store
+    }
+
+    fn verify(
+        verifier: &PinnedVerifier,
+        leaf: &CertificateDer<'_>,
+        host: &str,
+        now_unix: i64,
+    ) -> Result<ServerCertVerified, Error> {
+        let server_name = ServerName::try_from(host.to_string()).expect("server name");
+        verifier.verify_server_cert(
+            leaf,
+            &[],
+            &server_name,
+            &[],
+            UnixTime::since_unix_epoch(std::time::Duration::from_secs(now_unix as u64)),
+        )
+    }
+
+    #[test]
+    fn a_matching_pin_still_requires_a_trusted_valid_certificate() {
+        let authority = diting_cert_core::ca::CertAuthority::generate(NOW)
+            .expect("generate CA")
+            .authority;
+        let issued = authority.issue("dns.example", NOW).expect("issue leaf");
+        let chain = parse_certs(&issued.chain_pem);
+        let leaf = chain[0].clone();
+        let ca = chain[1].clone();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca.clone()).expect("trust the CA");
+        let verifier = build_verifier(roots, pinned_store("dns.example", &leaf));
+        assert!(verify(&verifier, &leaf, "dns.example", NOW).is_ok());
+
+        let expired = NOW + diting_cert_core::ca::LEAF_VALIDITY_AFTER_SECS + 1;
+        assert!(
+            verify(&verifier, &leaf, "dns.example", expired).is_err(),
+            "an expired pinned certificate must be rejected"
+        );
+
+        let mut wrong_roots = rustls::RootCertStore::empty();
+        wrong_roots.add(ca).expect("trust the CA");
+        let wrong_host = build_verifier(wrong_roots, pinned_store("other.example", &leaf));
+        assert!(
+            verify(&wrong_host, &leaf, "other.example", NOW).is_err(),
+            "a hostname mismatch must be rejected even when the pin matches"
+        );
+    }
+
+    #[test]
+    fn a_matching_pin_does_not_bypass_chain_validation() {
+        let authority = diting_cert_core::ca::CertAuthority::generate(NOW)
+            .expect("generate CA")
+            .authority;
+        let issued = authority.issue("dns.example", NOW).expect("issue leaf");
+        let leaf = parse_certs(&issued.chain_pem)[0].clone();
+        let other = diting_cert_core::ca::CertAuthority::generate(NOW)
+            .expect("generate other CA")
+            .authority;
+        let other_ca = parse_certs(other.ca_pem())[0].clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(other_ca).expect("trust the other CA");
+        let verifier = build_verifier(roots, pinned_store("dns.example", &leaf));
+        assert!(
+            verify(&verifier, &leaf, "dns.example", NOW).is_err(),
+            "a pin must not replace trust chain validation"
+        );
+    }
+
+    #[test]
+    fn a_mismatched_pin_is_rejected() {
+        let authority = diting_cert_core::ca::CertAuthority::generate(NOW)
+            .expect("generate CA")
+            .authority;
+        let issued = authority.issue("dns.example", NOW).expect("issue leaf");
+        let chain = parse_certs(&issued.chain_pem);
+        let leaf = chain[0].clone();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(chain[1].clone()).expect("trust the CA");
+        let mut pins = PinStore::default();
+        pins.insert_hash("dns.example", [0u8; 32]);
+        let verifier = build_verifier(roots, pins);
+        assert!(verify(&verifier, &leaf, "dns.example", NOW).is_err());
     }
 }
