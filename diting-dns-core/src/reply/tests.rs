@@ -47,7 +47,11 @@ fn answer(wire: &mut Vec<u8>, name: &str, rrtype: u16, ttl: u32, rdata: &[u8]) {
     wire.extend_from_slice(rdata);
 }
 
-fn response(answers: Vec<(String, u16, u32, Vec<u8>)>) -> Vec<u8> {
+fn response_for(
+    question_name: &str,
+    qtype: u16,
+    answers: Vec<(String, u16, u32, Vec<u8>)>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend(0x1234u16.to_be_bytes());
     out.extend(0x8180u16.to_be_bytes());
@@ -55,13 +59,17 @@ fn response(answers: Vec<(String, u16, u32, Vec<u8>)>) -> Vec<u8> {
     out.extend((answers.len() as u16).to_be_bytes());
     out.extend(0u16.to_be_bytes());
     out.extend(0u16.to_be_bytes());
-    out.extend(name_wire("target.example."));
-    out.extend(TYPE_A.to_be_bytes());
+    out.extend(name_wire(question_name));
+    out.extend(qtype.to_be_bytes());
     out.extend(1u16.to_be_bytes());
     for (name, rrtype, ttl, rdata) in answers {
         answer(&mut out, &name, rrtype, ttl, &rdata);
     }
     out
+}
+
+fn response(answers: Vec<(String, u16, u32, Vec<u8>)>) -> Vec<u8> {
+    response_for("target.example.", TYPE_A, answers)
 }
 
 fn cname_target(record: &ReplyRecord) -> String {
@@ -141,7 +149,7 @@ fn rewrite_ip_advertises_recursion() {
 
 #[test]
 fn rewrite_cname_copies_matching_addresses() {
-    let resolved = response(vec![
+    let records = vec![
         (
             "target.example.".to_string(),
             TYPE_CNAME,
@@ -151,7 +159,8 @@ fn rewrite_cname_copies_matching_addresses() {
         ("cdn.example.".to_string(), TYPE_A, 120, vec![1, 2, 3, 4]),
         ("cdn.example.".to_string(), TYPE_A, 90, vec![5, 6, 7, 8]),
         ("cdn.example.".to_string(), TYPE_AAAA, 60, vec![0x20; 16]),
-    ]);
+    ];
+    let resolved = response_for("target.example.", TYPE_A, records.clone());
 
     let plan = rewrite_cname(
         &query("origin.example.", TYPE_A),
@@ -168,10 +177,11 @@ fn rewrite_cname_copies_matching_addresses() {
     assert_eq!(plan.answers[1].rdata, vec![1, 2, 3, 4]);
     assert_eq!(plan.answers[2].rdata, vec![5, 6, 7, 8]);
 
+    let resolved_v6 = response_for("target.example.", TYPE_AAAA, records);
     let v6 = rewrite_cname(
         &query("origin.example.", TYPE_AAAA),
         "target.example.",
-        &resolved,
+        &resolved_v6,
     )
     .unwrap();
     assert_eq!(v6.answers.len(), 2);
@@ -180,12 +190,11 @@ fn rewrite_cname_copies_matching_addresses() {
 
 #[test]
 fn rewrite_cname_falls_through_without_addresses() {
-    let resolved = response(vec![(
-        "target.example.".to_string(),
-        TYPE_A,
-        60,
-        vec![1, 2, 3, 4],
-    )]);
+    let resolved = response_for(
+        "target.example.",
+        TYPE_AAAA,
+        vec![("target.example.".to_string(), TYPE_A, 60, vec![1, 2, 3, 4])],
+    );
     let plan = rewrite_cname(
         &query("origin.example.", TYPE_AAAA),
         "target.example",
@@ -196,6 +205,113 @@ fn rewrite_cname_falls_through_without_addresses() {
 
     let garbage = rewrite_cname(&query("origin.example.", TYPE_A), "target", b"not-dns").unwrap();
     assert!(garbage.is_not_applicable());
+}
+
+#[test]
+fn rewrite_cname_only_copies_records_reachable_from_the_target() {
+    let resolved = response_for(
+        "target.example.",
+        TYPE_A,
+        vec![
+            (
+                "unrelated.example.".to_string(),
+                TYPE_A,
+                60,
+                vec![9, 9, 9, 9],
+            ),
+            (
+                "target.example.".to_string(),
+                TYPE_CNAME,
+                60,
+                name_wire("cdn.example."),
+            ),
+            ("cdn.example.".to_string(), TYPE_A, 120, vec![1, 2, 3, 4]),
+            (
+                "cdn.example.".to_string(),
+                TYPE_CNAME,
+                60,
+                name_wire("edge.example."),
+            ),
+            ("edge.example.".to_string(), TYPE_A, 90, vec![5, 6, 7, 8]),
+        ],
+    );
+    let plan = rewrite_cname(
+        &query("origin.example.", TYPE_A),
+        "target.example",
+        &resolved,
+    )
+    .unwrap();
+    let owners: Vec<&str> = plan
+        .answers
+        .iter()
+        .map(|record| record.name.as_str())
+        .collect();
+    assert_eq!(
+        owners,
+        vec!["origin.example.", "cdn.example.", "edge.example."],
+        "only the target chain is copied"
+    );
+    assert_eq!(plan.answers[1].rdata, vec![1, 2, 3, 4]);
+    assert_eq!(plan.answers[2].rdata, vec![5, 6, 7, 8]);
+}
+
+#[test]
+fn rewrite_cname_rejects_responses_for_other_questions() {
+    let wrong_name = response_for(
+        "other.example.",
+        TYPE_A,
+        vec![("other.example.".to_string(), TYPE_A, 60, vec![1, 2, 3, 4])],
+    );
+    assert!(rewrite_cname(
+        &query("origin.example.", TYPE_A),
+        "target.example",
+        &wrong_name
+    )
+    .unwrap()
+    .is_not_applicable());
+
+    let wrong_type = response_for(
+        "target.example.",
+        TYPE_AAAA,
+        vec![("target.example.".to_string(), TYPE_A, 60, vec![1, 2, 3, 4])],
+    );
+    assert!(rewrite_cname(
+        &query("origin.example.", TYPE_A),
+        "target.example",
+        &wrong_type
+    )
+    .unwrap()
+    .is_not_applicable());
+
+    let mut not_response = response(vec![(
+        "target.example.".to_string(),
+        TYPE_A,
+        60,
+        vec![1, 2, 3, 4],
+    )]);
+    not_response[2] &= !0x80;
+    assert!(rewrite_cname(
+        &query("origin.example.", TYPE_A),
+        "target.example",
+        &not_response
+    )
+    .unwrap()
+    .is_not_applicable());
+
+    let mut nxdomain = response(vec![(
+        "target.example.".to_string(),
+        TYPE_A,
+        60,
+        vec![1, 2, 3, 4],
+    )]);
+    nxdomain[3] = 0x83;
+    assert!(rewrite_cname(
+        &query("origin.example.", TYPE_A),
+        "target.example",
+        &nxdomain
+    )
+    .unwrap()
+    .is_not_applicable());
 }
 
 #[test]
@@ -322,7 +438,7 @@ fn render_writes_answer_records() {
         60,
         vec![1, 2, 3, 4],
     )]);
-    let plan = rewrite_cname(&query_wire, "alias.example", &resolved).expect("plan");
+    let plan = rewrite_cname(&query_wire, "target.example", &resolved).expect("plan");
     let wire = render(&query_wire, &plan).expect("renders");
     let answer_at = 12 + name_wire("blocked.example.").len() + 4;
     let (_, next) = unpack_name(&wire, answer_at, wire.len()).expect("owner name");
@@ -330,7 +446,7 @@ fn render_writes_answer_records() {
     let length = u16::from_be_bytes([wire[next + 8], wire[next + 9]]) as usize;
     assert_eq!(
         &wire[next + 10..next + 10 + length],
-        name_wire("alias.example.").as_slice(),
+        name_wire("target.example.").as_slice(),
         "the CNAME target is packed as labels"
     );
 }
@@ -344,4 +460,30 @@ fn render_refuses_unusable_input() {
 
     let plan = servfail(&query_wire).expect("plan");
     assert!(render(&[0u8; 4], &plan).is_none());
+
+    let short_a = ReplyPlan::with(
+        RCODE_SUCCESS,
+        false,
+        vec![ReplyRecord {
+            rrtype: TYPE_A,
+            class: CLASS_INET,
+            ttl: 60,
+            name: "example.".to_string(),
+            rdata: vec![1, 2, 3],
+        }],
+    );
+    assert!(render(&query_wire, &short_a).is_none());
+
+    let short_aaaa = ReplyPlan::with(
+        RCODE_SUCCESS,
+        false,
+        vec![ReplyRecord {
+            rrtype: TYPE_AAAA,
+            class: CLASS_INET,
+            ttl: 60,
+            name: "example.".to_string(),
+            rdata: vec![0u8; 15],
+        }],
+    );
+    assert!(render(&query_wire, &short_aaaa).is_none());
 }

@@ -240,6 +240,79 @@ fn extract_normalizes_chain_targets() {
     );
 }
 
+fn name_wire(name: &str) -> Vec<u8> {
+    let question = question(name, 0);
+    question[..question.len() - 4].to_vec()
+}
+
+#[test]
+fn extract_and_response_chain_normalize_chain_targets_identically() {
+    let mut wire = header(0x1234, 0x8180, 1, 2, 0, 0);
+    wire.extend_from_slice(&question("example.com.", TYPE_A));
+    wire.extend_from_slice(&record(
+        "example.com.",
+        TYPE_CNAME,
+        60,
+        &name_wire("Bücher.Example."),
+    ));
+    wire.extend_from_slice(&record(
+        "xn--bcher-kva.example.",
+        TYPE_CNAME,
+        60,
+        &name_wire("Edge.Example."),
+    ));
+
+    let extracted = extract(&wire).expect("valid answer");
+    assert_eq!(
+        extracted.chain_targets,
+        vec![
+            ChainTarget {
+                domain: "xn--bcher-kva.example".to_string(),
+                kind: ChainKind::Cname,
+            },
+            ChainTarget {
+                domain: "edge.example".to_string(),
+                kind: ChainKind::Cname,
+            },
+        ]
+    );
+    let chain = diting_dns_wire::response_chain(&wire).expect("response chain");
+    assert_eq!(extracted.chain_targets, chain.targets);
+}
+
+#[test]
+fn extract_normalizes_svcb_targets() {
+    let mut rdata = vec![0, 1];
+    rdata.extend_from_slice(&name_wire("Svc.Example."));
+    let mut wire = header(0x1234, 0x8180, 1, 1, 0, 0);
+    wire.extend_from_slice(&question("example.com.", TYPE_HTTPS));
+    wire.extend_from_slice(&record("example.com.", TYPE_HTTPS, 60, &rdata));
+
+    let extracted = extract(&wire).expect("valid answer");
+    assert_eq!(
+        extracted.chain_targets,
+        vec![ChainTarget {
+            domain: "svc.example".to_string(),
+            kind: ChainKind::Svcb,
+        }]
+    );
+}
+
+#[test]
+fn extract_skips_non_hostname_chain_targets() {
+    let mut wire = header(0x1234, 0x8180, 1, 1, 0, 0);
+    wire.extend_from_slice(&question("example.com.", TYPE_A));
+    wire.extend_from_slice(&record(
+        "example.com.",
+        TYPE_CNAME,
+        60,
+        &name_wire("a b.example."),
+    ));
+
+    let extracted = extract(&wire).expect("structurally valid answer");
+    assert!(extracted.chain_targets.is_empty());
+}
+
 #[test]
 fn extract_reads_the_edns_extended_rcode() {
     let mut opt = header(0, 0, 0, 0, 0, 0);

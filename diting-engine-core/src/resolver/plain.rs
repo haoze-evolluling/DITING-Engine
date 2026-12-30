@@ -89,9 +89,8 @@ async fn query_udp(
         return Err(last_error);
     };
     let response = &buffer[..read];
-    let validation = validate(query, response);
-    if validation.status != status::ACCEPTED {
-        return Err(invalid_answer(&validation));
+    if let Err(error) = accept_response(query, response) {
+        return Err(error);
     }
 
     if is_truncated(response) {
@@ -101,6 +100,14 @@ async fn query_udp(
     }
 
     Ok(response.to_vec())
+}
+
+fn accept_response(query: &[u8], response: &[u8]) -> Result<(), String> {
+    let validation = validate(query, response);
+    if validation.status != status::ACCEPTED {
+        return Err(invalid_answer(&validation));
+    }
+    Ok(())
 }
 
 async fn query_tcp(
@@ -120,10 +127,12 @@ async fn query_tcp(
         exchange_tcp(&mut stream, query),
     )
     .await;
-    match outcome {
-        Ok(result) => result,
-        Err(_) => Err("plain TCP read: timed out".to_string()),
-    }
+    let response = match outcome {
+        Ok(result) => result?,
+        Err(_) => return Err("plain TCP read: timed out".to_string()),
+    };
+    accept_response(query, &response)?;
+    Ok(response)
 }
 
 async fn exchange_tcp(stream: &mut TcpStream, query: &[u8]) -> Result<Vec<u8>, String> {
@@ -208,5 +217,30 @@ mod tests {
             invalid_answer(&validation),
             "invalid upstream answer (status 5)"
         );
+    }
+
+    fn query_wire() -> Vec<u8> {
+        vec![
+            0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ]
+    }
+
+    fn response_wire(id: u16) -> Vec<u8> {
+        let mut out = query_wire();
+        out[0..2].copy_from_slice(&id.to_be_bytes());
+        out[2] = 0x81;
+        out[3] = 0x80;
+        out
+    }
+
+    #[test]
+    fn tcp_responses_go_through_the_same_validation() {
+        let query = query_wire();
+        assert!(accept_response(&query, &response_wire(0x1234)).is_ok());
+        assert!(accept_response(&query, &response_wire(0x9999)).is_err());
+        let mut servfail = response_wire(0x1234);
+        servfail[3] = 0x82;
+        assert!(accept_response(&query, &servfail).is_err());
     }
 }

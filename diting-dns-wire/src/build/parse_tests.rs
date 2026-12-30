@@ -523,6 +523,12 @@ fn truncate_drops_sections_in_order_and_sets_tc() {
     assert_eq!(bare.questions.len(), 1);
     assert!(bare.opt.is_some());
     assert!(bare.to_wire().expect("encode").len() <= max_no_answers);
+
+    let mut too_small = parsed.clone();
+    assert!(
+        !too_small.truncate_to(12),
+        "header plus question still exceeds the limit"
+    );
 }
 
 #[test]

@@ -57,3 +57,26 @@ fn a_clock_that_goes_backwards_does_not_expire_an_entry() {
     assert!(pool.release("dns:853", 9, 10_000));
     assert_eq!(pool.acquire("dns:853", 5_000), Some(Acquired::Idle(9)));
 }
+
+#[test]
+fn purge_expired_removes_only_stale_entries_and_empty_hosts() {
+    let pool = DotPool::new();
+    assert!(pool.release("old:853", 1, 0));
+    assert!(pool.release("old:853", 2, 1_000));
+    assert!(pool.release("fresh:853", 3, 20_000));
+
+    let expired = pool.purge_expired(TUNING.dot_idle_timeout_ms + 1);
+    assert_eq!(expired, vec![1]);
+    assert_eq!(pool.len("old:853"), 1);
+    assert_eq!(pool.len("fresh:853"), 1);
+
+    let expired = pool.purge_expired(TUNING.dot_idle_timeout_ms + 1_001);
+    assert_eq!(expired, vec![2]);
+    assert_eq!(pool.len("old:853"), 0);
+    assert_eq!(pool.acquire("old:853", 16_001), None);
+    assert_eq!(pool.len("fresh:853"), 1);
+
+    let expired = pool.purge_expired(TUNING.dot_idle_timeout_ms + 20_001);
+    assert_eq!(expired, vec![3]);
+    assert!(pool.is_empty());
+}

@@ -65,6 +65,23 @@ impl DotPool {
         ids
     }
 
+    pub fn purge_expired(&self, now_ms: i64) -> Vec<u64> {
+        let mut state = self.lock();
+        let mut ids = Vec::new();
+        state.retain(|_, entries| {
+            entries.retain(|entry| {
+                let expired =
+                    now_ms.saturating_sub(entry.last_used_ms) > TUNING.dot_idle_timeout_ms;
+                if expired {
+                    ids.push(entry.id);
+                }
+                !expired
+            });
+            !entries.is_empty()
+        });
+        ids
+    }
+
     pub fn len(&self, host: &str) -> u32 {
         self.lock()
             .get(host)

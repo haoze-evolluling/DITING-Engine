@@ -1,4 +1,9 @@
-use diting_dns_wire::{pack_name, parse_answer_records, parse_header, parse_question};
+use std::collections::HashSet;
+
+use diting_dns_wire::{
+    pack_name, parse_header, parse_question, read_record_header, section_capacity, unpack_name,
+    MIN_RECORD_WIRE_LEN, RECORD_HEADER_LEN,
+};
 use diting_go_compat::ip::to4;
 use diting_go_compat::netaddr::parse_ip;
 
@@ -184,9 +189,17 @@ pub fn rewrite_ip(query_wire: &[u8], ip: &str) -> Option<ReplyPlan> {
 
 pub fn rewrite_cname(query_wire: &[u8], target: &str, resolved_wire: &[u8]) -> Option<ReplyPlan> {
     let query = parse_query(query_wire)?;
-    let Some(records) = parse_answer_records(resolved_wire) else {
+    let Some(expected_question) = target_question_name(target) else {
         return Some(ReplyPlan::not_applicable());
     };
+    let target_owner = normalize_owner(&expected_question);
+    if target_owner.is_empty() {
+        return Some(ReplyPlan::not_applicable());
+    }
+    let Some(records) = parse_resolved_answers(resolved_wire, &query, &expected_question) else {
+        return Some(ReplyPlan::not_applicable());
+    };
+    let reachable = reachable_owners(&target_owner, &records);
 
     let mut answers = Vec::with_capacity(records.len() + 1);
     answers.push(ReplyRecord {
@@ -203,7 +216,7 @@ pub fn rewrite_cname(query_wire: &[u8], target: &str, resolved_wire: &[u8]) -> O
             TYPE_AAAA => record.rrtype == TYPE_AAAA && record.rdata.len() == 16,
             _ => false,
         };
-        if wanted {
+        if wanted && reachable.contains(&record.owner) {
             answers.push(ReplyRecord {
                 rrtype: record.rrtype,
                 class: record.class,
@@ -218,6 +231,106 @@ pub fn rewrite_cname(query_wire: &[u8], target: &str, resolved_wire: &[u8]) -> O
         return Some(ReplyPlan::not_applicable());
     }
     Some(ReplyPlan::with(RCODE_SUCCESS, false, answers))
+}
+
+struct ResolvedAnswer {
+    name: String,
+    owner: String,
+    rrtype: u16,
+    class: u16,
+    ttl: u32,
+    rdata: Vec<u8>,
+    cname_target: Option<String>,
+}
+
+fn parse_resolved_answers(
+    wire: &[u8],
+    query: &Query,
+    expected_question: &str,
+) -> Option<Vec<ResolvedAnswer>> {
+    let header = parse_header(wire)?;
+    if !header.is_response() || header.question_count != 1 || header.flags & 0x000f != 0 {
+        return None;
+    }
+    let (question, mut offset) = parse_question(wire, 12, true)?;
+    if !question.name.eq_ignore_ascii_case(expected_question)
+        || question.qtype != query.qtype
+        || question.qclass != query.qclass
+    {
+        return None;
+    }
+
+    let capacity = section_capacity(
+        header.answer_count,
+        wire.len().saturating_sub(offset),
+        MIN_RECORD_WIRE_LEN,
+    );
+    let mut answers = Vec::with_capacity(capacity);
+    for _ in 0..header.answer_count {
+        if offset >= wire.len() {
+            return None;
+        }
+        let (name, next) = unpack_name(wire, offset, wire.len())?;
+        let record = read_record_header(wire, next)?;
+        let rdata_start = next.checked_add(RECORD_HEADER_LEN)?;
+        let rdata_end = rdata_start.checked_add(record.rd_length)?;
+        if rdata_end > wire.len() {
+            return None;
+        }
+        let cname_target = if record.rrtype == TYPE_CNAME {
+            let (target, consumed) = unpack_name(wire, rdata_start, rdata_end)?;
+            if consumed != rdata_end {
+                return None;
+            }
+            Some(normalize_owner(&target))
+        } else {
+            None
+        };
+        answers.push(ResolvedAnswer {
+            owner: normalize_owner(&name),
+            name,
+            rrtype: record.rrtype,
+            class: record.class,
+            ttl: record.ttl,
+            rdata: wire[rdata_start..rdata_end].to_vec(),
+            cname_target,
+        });
+        offset = rdata_end;
+    }
+    Some(answers)
+}
+
+fn reachable_owners(target: &str, records: &[ResolvedAnswer]) -> HashSet<String> {
+    let mut reachable = HashSet::new();
+    reachable.insert(target.to_string());
+    loop {
+        let mut grew = false;
+        for record in records {
+            if let Some(next) = &record.cname_target {
+                if !next.is_empty()
+                    && reachable.contains(&record.owner)
+                    && reachable.insert(next.clone())
+                {
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return reachable;
+        }
+    }
+}
+
+fn normalize_owner(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn target_question_name(target: &str) -> Option<String> {
+    let mut wire = Vec::new();
+    if !pack_name(&fqdn(target), &mut wire) {
+        return None;
+    }
+    unpack_name(&wire, 0, wire.len()).map(|(name, _)| name)
 }
 
 fn fqdn(name: &str) -> String {
@@ -276,7 +389,18 @@ pub fn render(query_wire: &[u8], plan: &ReplyPlan) -> Option<Vec<u8>> {
 
         let start = out.len();
         match record.rrtype {
-            TYPE_A | TYPE_AAAA => out.extend_from_slice(&record.rdata),
+            TYPE_A => {
+                if record.rdata.len() != 4 {
+                    return None;
+                }
+                out.extend_from_slice(&record.rdata);
+            }
+            TYPE_AAAA => {
+                if record.rdata.len() != 16 {
+                    return None;
+                }
+                out.extend_from_slice(&record.rdata);
+            }
             TYPE_CNAME => {
                 let target = std::str::from_utf8(&record.rdata).ok()?;
                 if !pack_name(target, &mut out) {

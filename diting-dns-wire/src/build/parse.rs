@@ -238,7 +238,7 @@ impl ParsedMessage {
         while !self.answers.is_empty() && !self.fits(max) {
             self.answers.pop();
         }
-        true
+        self.fits(max)
     }
 
     fn fits(&self, max: usize) -> bool {

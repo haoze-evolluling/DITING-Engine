@@ -1,6 +1,7 @@
 use diting_dns_wire::{
-    parse_header, parse_question, read_record_header, section_capacity, skip_name, unpack_name,
-    ChainKind, ChainTarget, MessageHeader, Question, MIN_QUESTION_WIRE_LEN, RECORD_HEADER_LEN,
+    parse_header, parse_question, read_name, read_record_header, section_capacity, skip_name,
+    unpack_name, ChainKind, ChainTarget, MessageHeader, Question, MIN_QUESTION_WIRE_LEN,
+    RECORD_HEADER_LEN,
 };
 
 use crate::answer::{self, AnswerEntry};
@@ -259,22 +260,38 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
                     address,
                 });
             }
-            TYPE_CNAME => {
-                let (name, consumed) = unpack_name(response, rdata, end)?;
-                if consumed != end {
-                    return None;
+            TYPE_CNAME => match read_name(response, rdata, end) {
+                Some((name, consumed)) => {
+                    if consumed != end {
+                        return None;
+                    }
+                    push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Cname);
                 }
-                push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Cname);
-            }
+                None => {
+                    let (_, consumed) = unpack_name(response, rdata, end)?;
+                    if consumed != end {
+                        return None;
+                    }
+                }
+            },
             TYPE_SVCB | TYPE_HTTPS => {
                 if record.rd_length < 3 {
                     return None;
                 }
-                let (name, consumed) = unpack_name(response, rdata + 2, end)?;
-                if consumed > end {
-                    return None;
+                match read_name(response, rdata + 2, end) {
+                    Some((name, consumed)) => {
+                        if consumed > end {
+                            return None;
+                        }
+                        push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Svcb);
+                    }
+                    None => {
+                        let (_, consumed) = unpack_name(response, rdata + 2, end)?;
+                        if consumed > end {
+                            return None;
+                        }
+                    }
                 }
-                push_chain_target(&mut extracted.chain_targets, &name, ChainKind::Svcb);
             }
             _ => {}
         }
@@ -310,20 +327,13 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
 }
 
 fn push_chain_target(targets: &mut Vec<ChainTarget>, name: &str, kind: ChainKind) {
-    let trimmed = name.trim_matches(is_go_space);
-    let lowered = trimmed.to_ascii_lowercase();
-    let domain = lowered.strip_suffix('.').unwrap_or(&lowered);
-    if domain.is_empty() {
+    if name.is_empty() {
         return;
     }
     targets.push(ChainTarget {
-        domain: domain.to_string(),
+        domain: name.to_string(),
         kind,
     });
-}
-
-fn is_go_space(character: char) -> bool {
-    matches!(character, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
 }
 
 fn parse_sections(wire: &[u8]) -> Option<Sections> {
