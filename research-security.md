@@ -185,7 +185,7 @@ Bootstrap 解析用于确定上游 DNS 服务器（如 DoH/DoT/plain provider �
 
 **位置**
 
-- `diting-runtime/src/privacy.rs:3` `is_private_or_loopback`（另见 COR-26：`diting-gate-core/src/ipclass.rs` 的 MITM 内网判定更弱，漏掉 ULA/CGNAT）
+- `diting-runtime/src/privacy.rs:3` `is_private_or_loopback`（另见 COR-39：`diting-gate-core/src/ipclass.rs` 的 MITM 内网判定更弱，漏掉 ULA/CGNAT）
 
 **代码事实**
 

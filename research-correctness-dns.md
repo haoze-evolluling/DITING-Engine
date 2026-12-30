@@ -19,7 +19,7 @@
 
 ---
 
-## COR-03 DoH 全量读取无流式上限；DoT 硬上限 4096 与 DoH 不一致（中）
+## COR-02 DoH 全量读取无流式上限；DoT 硬上限 4096 与 DoH 不一致（中）
 
 **位置**：`diting-engine-core/src/resolver/doh.rs:90`、`diting-upstream-core/src/framing.rs:3` `DOT_MAX_RESPONSE_LEN = 4096`
 
@@ -35,7 +35,7 @@
 
 ---
 
-## COR-04 blocked_chain 的 allow 豁免过宽（低中）
+## COR-03 blocked_chain 的 allow 豁免过宽（低中）
 
 **位置**：`diting-runtime/src/dns/forward.rs:261` `blocked_chain`
 
@@ -60,7 +60,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-05 并发去重仅以第一个问题作 key（中低）
+## COR-04 并发去重仅以第一个问题作 key（中低）
 
 **位置**：`diting-runtime/src/dns/flight.rs`
 
@@ -74,7 +74,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-06 多问题查询阻断响应按第一问题构造（低）
+## COR-05 多问题查询阻断响应按第一问题构造（低）
 
 **位置**：`diting-runtime/src/dns/mod.rs:83`、`diting-runtime/src/dns/forward.rs` `reply::block`、`diting-dns-core/src/reply.rs`
 
@@ -90,7 +90,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-12 DynamicBlocks 在 request_threshold=0 时无界增长（低，纵深防御）
+## COR-06 DynamicBlocks 在 request_threshold=0 时无界增长（低，纵深防御）
 
 **位置**：`diting-dns-core/src/block.rs:47` `response_for`、`:82` `escalated`、`:91` `entries.len() > MAX_ENTRIES`
 
@@ -104,7 +104,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-13 DNS 缓存 TTL 偏移与元数据一致性（低）
+## COR-07 DNS 缓存 TTL 偏移与元数据一致性（低）
 
 **位置**：`diting-dns-cache-core/src/cache.rs`、`diting-dns-wire/src/response.rs`
 
@@ -121,7 +121,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-14 strip_ipv6_hints 解析失败时原样返回（低）
+## COR-08 strip_ipv6_hints 解析失败时原样返回（低）
 
 **位置**：`diting-runtime/src/dns/forward.rs` `strip_ipv6_hints`
 
@@ -135,7 +135,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-15 解析路径宽松（低）
+## COR-09 解析路径宽松（低）
 
 **位置**：`diting-dns-wire/src/build/parse.rs` `parse_question`、`validate`、`parse_sections`
 
@@ -151,7 +151,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-16 SVCB/CAA 解析细节不一致（低）
+## COR-10 SVCB/CAA 解析细节不一致（低）
 
 **位置**：`diting-dns-wire/src/build/parse_rdata.rs`
 
@@ -171,7 +171,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-17 DoT 空闲连接无后台清理（低）
+## COR-11 DoT 空闲连接无后台清理（低）
 
 **位置**：`diting-engine-core/src/resolver/dot.rs` `DotPool::release`/`acquire`、`close_all`
 
@@ -185,7 +185,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-18 system_lookup 的 UDP→TCP fallback 未在返回前 validate（低）
+## COR-12 system_lookup 的 UDP→TCP fallback 未在返回前 validate（低）
 
 **位置**：`diting-engine-core/src/resolver/schedule.rs:114` `system_lookup`、`diting-engine-core/src/resolver/plain.rs:30` `query_udp`/`query_tcp`
 
@@ -199,7 +199,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-19 ParsedMessage::truncate_to 返回值不严谨（低）
+## COR-13 ParsedMessage::truncate_to 返回值不严谨（低）
 
 **位置**：`diting-dns-wire/src/build/parse.rs:224`
 
@@ -213,7 +213,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-21 reply::rewrite_cname 复制所有同 qtype 记录（低）
+## COR-14 reply::rewrite_cname 复制所有同 qtype 记录（低）
 
 **位置**：`diting-dns-core/src/reply.rs` `rewrite_cname`、`render`、`decode_reply`
 
@@ -229,7 +229,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-22 extract 与 response_chain 名称规范化不一致（低）
+## COR-15 extract 与 response_chain 名称规范化不一致（低）
 
 **位置**：`diting-dns-core/src/message.rs` `extract`、`diting-dns-wire/src/chain.rs` `response_chain`/`read_name`
 
@@ -243,7 +243,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-23 schedule::finish 在上游全失败且错误为空时返回空响应（低）
+## COR-16 schedule::finish 在上游全失败且错误为空时返回空响应（低）
 
 **位置**：`diting-engine-core/src/resolver/schedule.rs` `finish`
 
@@ -257,7 +257,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-28 resolve_domain 未做 rebinding 防护与 CNAME 链策略检查（低）
+## COR-17 resolve_domain 未做 rebinding 防护与 CNAME 链策略检查（低）
 
 **位置**：`diting-runtime/src/engine/resolve.rs:52` `resolve_domain`
 
@@ -285,7 +285,7 @@ if qnames.iter().any(|qname| {
 
 ---
 
-## COR-29 Standalone TCP 读错误被当作成功处理，且缺少查询速率限制（低）
+## COR-18 Standalone TCP 读错误被当作成功处理，且缺少查询速率限制（低）
 
 **位置**：`diting-runtime/src/standalone.rs:307`、`:325` `serve_tcp_connection`
 
@@ -317,7 +317,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-34 set_rewrite_rules 空负载无法清空重写规则（低）
+## COR-19 set_rewrite_rules 空负载无法清空重写规则（低）
 
 **位置**：`diting-runtime/src/engine/config.rs:70` `set_rewrite_rules`
 
@@ -337,7 +337,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-35 upstream 长度前缀对 >65535 的查询静默截断（低）
+## COR-20 upstream 长度前缀对 >65535 的查询静默截断（低）
 
 **位置**：`diting-upstream-core/src/framing.rs:8-20` `frame_into`/`encode_length_prefixed`、`diting-upstream-core/src/ffi.rs:89-108` `diting_upstream_frame`
 
@@ -351,7 +351,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-38 缓存命中路径丢失 upstream_dns blocked 分类（低）
+## COR-21 缓存命中路径丢失 upstream_dns blocked 分类（低）
 
 **位置**：`diting-runtime/src/dns/forward.rs:28-120`（缓存命中/陈旧分支）、`diting-runtime/src/dns/flight.rs:80-90`（`cache.put`）、`diting-dns-core/src/answer.rs` `inspect`
 
@@ -365,7 +365,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-41 build_query/validate_domain 接受空白、控制字符与非 ASCII 字节（低）
+## COR-22 build_query/validate_domain 接受空白、控制字符与非 ASCII 字节（低）
 
 **位置**：`diting-engine-core/src/resolver/mod.rs:280-320` `build_query`/`validate_domain`/`encoded_name_len`
 
@@ -379,7 +379,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-43 validate/extract/parse_response 静默接受声明记录数多于实际字节的截断响应（中）
+## COR-23 validate/extract/parse_response 静默接受声明记录数多于实际字节的截断响应（中）
 
 **位置**：`diting-dns-core/src/message.rs:121-175` `validate`、`:328-380` `parse_sections`、`:175-210` `extract`、`diting-dns-wire/src/response.rs:85-105` `parse_response`
 
@@ -397,7 +397,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-44 策略路由规则以 `.` 开头的后缀模式未校验标签边界，误匹配非子域主机（低）
+## COR-24 策略路由规则以 `.` 开头的后缀模式未校验标签边界，误匹配非子域主机（低）
 
 **位置**：`diting-policy-core/src/route.rs:40-54` `domain_matches`
 
@@ -413,7 +413,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-45 策略规则与禁用规则模式未去除尾部根点，带尾点规则不生效（低）
+## COR-25 策略规则与禁用规则模式未去除尾部根点，带尾点规则不生效（低）
 
 **位置**：`diting-policy-core/src/snapshot.rs:89-92` `disabled_rules`、`:458-470` `collect_patterns`、`diting-policy-core/src/tables.rs:73` `parse_inverted`、`diting-policy-core/src/special.rs:38` `SpecialRule::parse`、`diting-policy-core/src/glob.rs`/`wildcard_index.rs`
 
@@ -431,7 +431,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-46 多问题查询仍命中本地资源/DDR/CNAME 重写的单问题分支（低）
+## COR-26 多问题查询仍命中本地资源/DDR/CNAME 重写的单问题分支（低）
 
 **位置**：`diting-runtime/src/dns/mod.rs:78-130`
 
@@ -445,7 +445,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-47 DNAME 可达性闭包每轮只重写一个匹配名，多 QNAME/后缀场景可能提前终止漏判（低）
+## COR-27 DNAME 可达性闭包每轮只重写一个匹配名，多 QNAME/后缀场景可能提前终止漏判（低）
 
 **位置**：`diting-dns-wire/src/chain.rs:391-433` `reachable_set`
 
@@ -461,7 +461,7 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-54 DNS extract 将 authority 段记录当作 answer 记录处理（中低）
+## COR-28 DNS extract 将 authority 段记录当作 answer 记录处理（中低）
 
 **位置**：`diting-dns-core/src/message.rs:175-300` `extract`
 
@@ -475,11 +475,11 @@ if tokio::time::timeout(TCP_IDLE_TIMEOUT, stream.read_exact(&mut query))
 
 ---
 
-## COR-55 remember_answers 多问题响应把所有地址归属到首个 QNAME（低）
+## COR-29 remember_answers 多问题响应把所有地址归属到首个 QNAME（低）
 
 **位置**：`diting-runtime/src/dns/mod.rs:26-51` `remember_answers`
 
-**事实**：`remember_answers` 用 `query_infos(query).into_iter().next()` 只取第一个问题名 `info.name`；随后 `extract(response)` 遍历整个 answer（按 COR-54 还包含 authority）段的所有 A/AAAA，并把每个地址都以 `engine.domains().remember(ip, &info.name, record.ttl)` 记录到首个问题名。多问题查询（QDCOUNT>1）转发后响应若包含第二个问题的地址记录（或 CNAME/附加可达地址），这些 IP 会被映射到第一个域名；`forward` 对多问题仅按 `qnames` 做链/allow 检查，未按问题拆分响应。
+**事实**：`remember_answers` 用 `query_infos(query).into_iter().next()` 只取第一个问题名 `info.name`；随后 `extract(response)` 遍历整个 answer（按 COR-28 还包含 authority）段的所有 A/AAAA，并把每个地址都以 `engine.domains().remember(ip, &info.name, record.ttl)` 记录到首个问题名。多问题查询（QDCOUNT>1）转发后响应若包含第二个问题的地址记录（或 CNAME/附加可达地址），这些 IP 会被映射到第一个域名；`forward` 对多问题仅按 `qnames` 做链/allow 检查，未按问题拆分响应。
 
 **影响**：`DomainMap` 的 IP→host 映射被错误域名覆盖（TTL 30s~1h），后续 `proxy_target` 在代理路由且未嗅探到 host 时可能用错误域名作为代理目标（连接错误站点/日志归属错误）；正常单问题响应不受影响，多问题查询在标准解析器中少见但可被客户端构造。
 

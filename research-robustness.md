@@ -56,10 +56,10 @@
 
 **事实**：已抽查 dns-core、mitm-core、sniffer-core、proxy-core、config-core、gate-core、ratelimit-core、dns64-core、safebrowsing-core、response-core、cosmetic-core、upstream-core、bootstrap-core、telemetry-core、flow-core、dns-cache-core 的 FFI：输入指针/长度与输出指针检查总体较完整（多使用 `diting-ffi-core` 的 `bytes_argument/text_argument/write_owned/respond`，其对 null 有检查）。发现的具体缺口：
 
-- `diting-safebrowsing-core/src/ffi.rs:88` `diting_sb_plan` 未要求 `out_ptr`/`out_len` 同时非空（见 COR-27）；
+- `diting-safebrowsing-core/src/ffi.rs:88` `diting_sb_plan` 未要求 `out_ptr`/`out_len` 同时非空（见 COR-40）；
 - `diting-cosmetic-core/src/ffi.rs:228` 把 `written as u32` 截断；`diting-upstream-core/src/ffi.rs:101` 在 `out` 非空时直接以 `out_cap` 构造可变切片，未限制 `out_cap` 合理性（调用方契约）；
 - `diting-dns64-core/src/ffi.rs`、`diting-config-core/src/ffi.rs`、`diting-proxy-core/src/ffi.rs` 等未包 `catch_unwind`，若内部未来引入 panic/expect 会跨 FFI 边界；
-- 第 3 轮补充：`diting-upstream-core/src/ffi.rs:89` `diting_upstream_frame` 未限制 `query_len <= 65535`（见 COR-35）；`diting-resolver-core/src/ffi.rs:54` `diting_resolver_record_failure` 的 `weight` 可直接触发线性循环（见 ROB-11）；`diting-resolver-core/src/ffi.rs:109` `score`/`record_success` 接受任意 `now_ns`/`rtt_ns` 可能触发溢出或负 EWMA。
+- 第 3 轮补充：`diting-upstream-core/src/ffi.rs:89` `diting_upstream_frame` 未限制 `query_len <= 65535`（见 COR-20）；`diting-resolver-core/src/ffi.rs:54` `diting_resolver_record_failure` 的 `weight` 可直接触发线性循环（见 ROB-11）；`diting-resolver-core/src/ffi.rs:109` `score`/`record_success` 接受任意 `now_ns`/`rtt_ns` 可能触发溢出或负 EWMA。
 
 **影响**：当前已审函数未发现由空指针/长度导致的直接 UB，但缺少统一 panic 防护，内部 `expect`/切片 panic 可导致进程 abort 或未定义行为。
 
@@ -137,7 +137,7 @@
 
 **事实**
 
-- 与 COR-29 相同：`timeout(read_exact).await.is_err()` 判断遗漏 `Ok(Err(_))`，异常断连后会用零填充 query 继续处理；
+- 与 COR-18 相同：`timeout(read_exact).await.is_err()` 判断遗漏 `Ok(Err(_))`，异常断连后会用零填充 query 继续处理；
 - standalone TCP 连接只在 accept 时检查 `engine.allow_client`（按 IP），未对每条查询应用 `engine.allow_connection_rate(BucketKind::Query, ...)`；已建立的单连接可无限制流水线发送查询，而 tunnel 的 `dnsflow::serve_tcp` 对每条查询都检查 Query 桶；
 - `spawn_udp` 与 `spawn_tcp` 的 `recv_from`/`accept` 错误直接 `continue`，持久错误（如 Windows UDP ICMP 重置、fd 耗尽）可能忙循环。
 
@@ -170,12 +170,12 @@
 
 - `validate_host_port` 用 `split_host_port(server)` 仅检查格式，忽略返回的端口字符串，且 `split_host_port` 不校验端口为数字：`1.1.1.1:abc`、`1.1.1.1:`、`dns.example:99999` 均通过配置校验；host 部分只拒绝“含冒号但不是 IP”的情况，含空格等非法字符的主机名也会通过。
 - `validate_doh` 的 `valid_authority_port` 对空端口（`https://host:`）返回 true（测试明确接受该形式，与 Go URL 解析兼容），但不检查端口范围；对 `[..]` 只检查存在 `]` 及后缀端口，不校验括号内是否为合法 IPv6，`https://[not-an-ip]/x` 可通过配置校验并在运行期 Uri/ServerName 解析时才失败；host 仅排除 `%`/空格/反斜杠。
-- `rewrite::classify` 接受任意非 IP 目标字符串作为 cname（测试明确接受 `not a host?`），后续成为 MITM `Location` 头值（可触发 COR-07 panic）。
+- `rewrite::classify` 接受任意非 IP 目标字符串作为 cname（测试明确接受 `not a host?`），后续成为 MITM `Location` 头值（可触发 COR-31 panic）。
 - `IpRuleStore::from_json` 对非法 CIDR（如拼写错误、带空格、前缀越界）静默跳过，`set_ip_rules` 仍返回 `Ok`，用户无法察觉 IP 阻断规则未生效。
 
 **影响**
 
-错误配置被接受后在运行期表现为解析失败、panic 或过滤静默失效；排障困难，且 rewrite 目标问题可被远程请求触发 panic（见 COR-07）。
+错误配置被接受后在运行期表现为解析失败、panic 或过滤静默失效；排障困难，且 rewrite 目标问题可被远程请求触发 panic（见 COR-31）。
 
 **建议**
 
@@ -385,7 +385,7 @@
 - `tx` 保持存活使 relay/MITM/DNS flow 任务在 `rx.recv()` 上不会因通道关闭而退出（除非自身有超时或上游关闭）；MITM handler 若在 keep-alive 等待请求、relay 若在等待 inbound/上游，会继续占用 tokio task 与上游 TCP 连接；`WriteBacklog.entries` 中该 key 的待写数据/credit 也不会被 `forget`。
 - 仅在相同四元组后续被复用并覆盖 `flows` 条目、`AbortAll` 或 Session shutdown 时才可能清理；大量空闲连接（如 HTTP keep-alive 超过 300s 或半开连接）会持续累积。
 
-**影响**：正常长连接空闲超时后残留 `flows` 条目、flow 任务与上游连接，长期运行导致任务/内存/上游连接泄漏；同时客户端在旧连接上再发数据时 netstack 已无 flow，不会收到 RST，连接表现为挂起（与 COR-09 的退出路径问题相互放大）。
+**影响**：正常长连接空闲超时后残留 `flows` 条目、flow 任务与上游连接，长期运行导致任务/内存/上游连接泄漏；同时客户端在旧连接上再发数据时 netstack 已无 flow，不会收到 RST，连接表现为挂起（与 COR-33 的退出路径问题相互放大）。
 
 **建议**：让 `expire_idle` 返回过期 key 列表（或提供 drain 接口），在 stack 主循环中对每个过期 key 发送 cancel、从 `flows` 移除并 `writes.forget`；统一 `net.tcp_remove` 与 session 状态清理；补充 `tcp_idle` 过期后 active_sessions/task/upstream 清理测试。
 

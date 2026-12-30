@@ -5,7 +5,7 @@
 
 ---
 
-## COR-02 Netstack TCP EOF 在通道满时静默丢弃（中）
+## COR-30 Netstack TCP EOF 在通道满时静默丢弃（中）
 
 **位置**：`diting-runtime/src/netstack/stack/tcp.rs:59` `collect_tcp_output_into`、`diting-runtime/src/tunnel/session/tcp.rs:142` `dispatch_tcp_output`
 
@@ -21,13 +21,13 @@
 
 ---
 
-## COR-07 full_response 对重定向 Location 使用 expect 可 panic（中）
+## COR-31 full_response 对重定向 Location 使用 expect 可 panic（中）
 
 **位置**：`diting-runtime/src/mitm/http.rs:302` `.expect("the response is well formed")`、`diting-runtime/src/mitm/local.rs` `LocalMode::Redirect`
 
 **事实**：`full_response`（`diting-runtime/src/mitm/http.rs:302`）对 `Response::builder().header(...).body(...)` 使用 `.expect("the response is well formed")`。`LocalMode::Redirect`（`diting-runtime/src/mitm/local.rs:160`）的 `Location` 为 `format!("https://{target}")` 拼接请求 `path_and_query`。`target` 来自 `rewrite_target()` → `RewriteTable`，由 `diting-config-core/src/rewrite.rs:18` 的 `classify` 生成：它只做 `go_lower_trim_dot(target)`，不校验域名/头值合法性（测试明确接受 `"not a host?"`）。因此配置中 rewrite 目标若包含控制字符（`\r`/`\n`）或非 ASCII 字符（如中文域名），`HeaderValue` 构造失败，`full_response` 直接 panic；请求 path 由 `http::Uri` 保证 ASCII 合法性，但 target 来自配置不受此保护。
 
-**影响**：错误或含国际化域名的 rewrite 配置会导致访问被重写域时 MITM 任务 panic（连接中断；若 panic 在共享线程/未捕获任务中可能影响稳定性）。该 panic 发生在 tokio 任务内时不会发送 `Abort`/`CloseWrite` 事件，netstack flow 可能一直保留到 300s 空闲超时（与 COR-09 同类）。
+**影响**：错误或含国际化域名的 rewrite 配置会导致访问被重写域时 MITM 任务 panic（连接中断；若 panic 在共享线程/未捕获任务中可能影响稳定性）。该 panic 发生在 tokio 任务内时不会发送 `Abort`/`CloseWrite` 事件，netstack flow 可能一直保留到 300s 空闲超时（与 COR-33 同类）。
 
 **建议**：`full_response` 返回 `Result` 并在 header 非法时生成 500/502；`classify`/rewrite 配置校验目标为合法 host（ASCII/punycode，禁止控制字符）；`Location` 构造使用 `HeaderValue::from_str` 并显式处理错误。
 
@@ -37,7 +37,7 @@
 
 ---
 
-## COR-08 CA 保存 marker 从未读取，Windows 替换非原子（中低）
+## COR-32 CA 保存 marker 从未读取，Windows 替换非原子（中低）
 
 **位置**：`diting-runtime/src/mitm/cert.rs` `save()`、`load_or_generate()`、`atomic_replace()`
 
@@ -53,7 +53,7 @@
 
 ---
 
-## COR-09 MITM 多条退出路径不发送 CloseWrite/Abort（中低，待确认）
+## COR-33 MITM 多条退出路径不发送 CloseWrite/Abort（中低，待确认）
 
 **位置**：`diting-runtime/src/mitm/handler.rs` `serve_local`、`intercept_tls`、`handle_tcp_cancellable`；`diting-runtime/src/mitm/stream.rs`（`ClientStream` 无 Drop 实现）
 
@@ -69,7 +69,7 @@
 
 ---
 
-## COR-10 writeback 完成/半关闭路径可能残留 entry 与 credit（中低，待确认）
+## COR-34 writeback 完成/半关闭路径可能残留 entry 与 credit（中低，待确认）
 
 **位置**：`diting-runtime/src/tunnel/writeback.rs:101` `flush_all`、`:108` `forget`、`:133` `flush`
 
@@ -85,7 +85,7 @@
 
 ---
 
-## COR-11 TCP relay 取消竞态：TcpKey 无 generation（中低，待确认）
+## COR-35 TCP relay 取消竞态：TcpKey 无 generation（中低，待确认）
 
 **位置**：`diting-runtime/src/tunnel/relay.rs`、`diting-runtime/src/tunnel/session/tcp.rs`、`diting-runtime/src/tunnel/session/stack.rs`
 
@@ -101,7 +101,7 @@
 
 ---
 
-## COR-20 Events 队列满时静默丢弃控制事件（低）
+## COR-36 Events 队列满时静默丢弃控制事件（低）
 
 **位置**：`diting-runtime/src/tunnel/queue.rs` `Events::try_push_command`
 
@@ -117,7 +117,7 @@
 
 ---
 
-## COR-24 请求规则规范化剥掉首个 `*`，导致前导通配模式失配（中）
+## COR-37 请求规则规范化剥掉首个 `*`，导致前导通配模式失配（中）
 
 **位置**：`diting-request-core/src/rules.rs:47` `normalize`、`:70` `pattern_matches`、`diting-request-core/src/rule_index.rs:94`
 
@@ -152,7 +152,7 @@ let stripped = lowered.strip_prefix('*').unwrap_or(&lowered);
 
 ---
 
-## COR-25 Safe Browsing 缓存按 2 字节前缀去重，前缀碰撞时漏判命中（中低）
+## COR-38 Safe Browsing 缓存按 2 字节前缀去重，前缀碰撞时漏判命中（中低）
 
 **位置**：`diting-safebrowsing-core/src/cache.rs:75` `HashCache::lookup`
 
@@ -181,7 +181,7 @@ Safe Browsing / 家长控制对命中黑名单的域名漏报（尤其攻击者�
 
 ---
 
-## COR-26 MITM 内部地址判定漏掉 IPv6 ULA 与 CGNAT（低）
+## COR-39 MITM 内部地址判定漏掉 IPv6 ULA 与 CGNAT（低）
 
 **位置**：`diting-gate-core/src/ipclass.rs:17` `is_private_ip`、`:26` `is_loopback_or_internal`、`diting-gate-core/src/admit.rs:123`
 
@@ -202,7 +202,7 @@ Safe Browsing / 家长控制对命中黑名单的域名漏报（尤其攻击者�
 
 ---
 
-## COR-27 Safe Browsing FFI 输出指针校验不全与 configure 缓存重建（低）
+## COR-40 Safe Browsing FFI 输出指针校验不全与 configure 缓存重建（低）
 
 **位置**：`diting-safebrowsing-core/src/ffi.rs:88` `diting_sb_plan`、`diting-safebrowsing-core/src/engine.rs:42` `configure`
 
@@ -226,7 +226,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-30 本地资源响应重复 Content-Type 头（低）
+## COR-41 本地资源响应重复 Content-Type 头（低）
 
 **位置**：`diting-cosmetic-core/src/local.rs:69` `text_response`、`diting-runtime/src/mitm/local.rs:52` `asset_response_with_snapshot`
 
@@ -248,7 +248,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-31 HTML 注入改写响应后残留校验头（低）
+## COR-42 HTML 注入改写响应后残留校验头（低）
 
 **位置**：`diting-runtime/src/mitm/inject.rs:129` `inject_html_limited`
 
@@ -268,7 +268,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-32 remove_param 的 glob/路径匹配边界过宽（低）
+## COR-43 remove_param 的 glob/路径匹配边界过宽（低）
 
 **位置**：`diting-runtime/src/mitm/privacy.rs:128` `pattern_matches`、`:139` `glob_matches`
 
@@ -292,7 +292,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-33 外观规则 domain key 未规范化（低）
+## COR-44 外观规则 domain key 未规范化（低）
 
 **位置**：`diting-runtime/src/mitm/settings.rs:344` `compile_cosmetic`、`diting-cosmetic-core/src/rules.rs:44` `Rules::render`
 
@@ -314,7 +314,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-36 Go 正则翻译在字符类内保留 Unicode 语义的否定简写（低）
+## COR-45 Go 正则翻译在字符类内保留 Unicode 语义的否定简写（低）
 
 **位置**：`diting-go-compat/src/regex.rs:19-29` `translate`
 
@@ -328,7 +328,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-37 DomainMap 按 IP 覆盖式记录并用于代理目标回退，共享 IP 场景可能错配域名（低中）
+## COR-46 DomainMap 按 IP 覆盖式记录并用于代理目标回退，共享 IP 场景可能错配域名（低中）
 
 **位置**：`diting-runtime/src/dns/mod.rs:26-54` `remember_answers`、`diting-runtime/src/domain_map.rs:25-66`、`diting-runtime/src/mitm/handler.rs:840-850`、`diting-runtime/src/tunnel/relay.rs:174-185`、`:511`
 
@@ -340,21 +340,21 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 **影响**：后续对同一 IP 的无 SNI/无 Host 连接（或 UDP relay）可能被代理以无关域名拨号，代理侧重新解析该域名后可能连到不同地址（结合 DNS 重绑定/动态解析），造成连接错路由；日志/归属也会显示错误域名。对直连模式不生效，仅在 Route::Proxy 且缺少 sniffed hostname 时触发。
 
-**建议**：代理拨号回退优先使用目标 IP 而非 DNS 反查映射；如保留映射，按 IP 保存候选集合/最近 TTL 并校验与当前连接一致性；`relay_peeked` 等调用方应传入已知 hostname（见 COR-39）；补充共享 IP 与无 Host/SNI 的测试。
+**建议**：代理拨号回退优先使用目标 IP 而非 DNS 反查映射；如保留映射，按 IP 保存候选集合/最近 TTL 并校验与当前连接一致性；`relay_peeked` 等调用方应传入已知 hostname（见 COR-47）；补充共享 IP 与无 Host/SNI 的测试。
 
 **置信度**：高（代码逻辑）；实际影响取决于是否使用出站代理与域名解析行为。
 
 ---
 
-## COR-39 relay_peeked 在已知 hostname 时仍以 None 拨号，代理域名透传丢失目标（低）
+## COR-47 relay_peeked 在已知 hostname 时仍以 None 拨号，代理域名透传丢失目标（低）
 
 **位置**：`diting-runtime/src/mitm/handler.rs:877-905` `relay_peeked`、`:830-875` `dial_upstream`、调用点 `:117`/`:142`/`:155`/`:205`/`:289`/`:594`/`:612`/`:638`/`:669`
 
 **事实**：`relay_peeked` 固定调用 `dial_upstream(..., hostname: None, ...)`，即使 handler 此时已经通过 SNI/Host 嗅探得到 `hostname`（例如 ALPN 不支持/不完整、`allowed=false` 的 bypass/敏感域、`max_sessions` 耗尽、上游 TLS/证书失败等分支）。在 `Route::Proxy` 下，`dial_upstream` 只有收到 `Some(host)` 才会用 `Target::domain(host, port)` 透传域名；传 `None` 会退回 `DomainMap` 或 `Target::Ip`。
 
-**影响**：本应透传原域名的代理连接可能改为按 IP 或错误映射域名拨号（见 COR-37），在远程代理/按域名出站路由场景造成连接目标不一致或失败；日志也无法反映实际域名。
+**影响**：本应透传原域名的代理连接可能改为按 IP 或错误映射域名拨号（见 COR-46），在远程代理/按域名出站路由场景造成连接目标不一致或失败；日志也无法反映实际域名。
 
-**建议**：给 `relay_peeked` 增加 `hostname: Option<&str>` 参数，调用点传入已知嗅探结果（Unknown 协议/无 host 时才为 `None`）；与 COR-37 的回退策略一起调整。
+**建议**：给 `relay_peeked` 增加 `hostname: Option<&str>` 参数，调用点传入已知嗅探结果（Unknown 协议/无 host 时才为 `None`）；与 COR-46 的回退策略一起调整。
 
 **置信度**：高。
 
@@ -362,7 +362,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-40 deflate 响应仅嗅探一次 fill_buf，首块不足 2 字节会误判编码（低）
+## COR-48 deflate 响应仅嗅探一次 fill_buf，首块不足 2 字节会误判编码（低）
 
 **位置**：`diting-runtime/src/mitm/inject.rs:108-121`、`:204-212` `is_zlib_stream`
 
@@ -376,7 +376,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-42 FlowTable 的 collect_since 不报告淘汰缺口，total_bytes 非饱和相加（低）
+## COR-49 FlowTable 的 collect_since 不报告淘汰缺口，total_bytes 非饱和相加（低）
 
 **位置**：`diting-flow-core/src/session.rs:143-145` `total_bytes`、`:342-356` `collect_since`、`:331-333` `reset`
 
@@ -394,7 +394,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-48 Injector 的 scanned 统计重复计入 carry，跨块 `<head>` 注入会被提前放弃（中低）
+## COR-50 Injector 的 scanned 统计重复计入 carry，跨块 `<head>` 注入会被提前放弃（中低）
 
 **位置**：`diting-cosmetic-core/src/inject.rs:140-165` `Injector::process`、`:189-230` `do_inject`、`diting-runtime/src/mitm/inject.rs:290-325` `InjectingReader::poll_read`
 
@@ -414,7 +414,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-49 ScriptletStore::matches 在多域名规则命中同一 host 时重复返回同一规则（低）
+## COR-51 ScriptletStore::matches 在多域名规则命中同一 host 时重复返回同一规则（低）
 
 **位置**：`diting-runtime/src/mitm/scriptlets.rs:139-172` `ScriptletStore::new`、`:221-258` `matches`
 
@@ -428,7 +428,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-50 HTTP CONNECT 响应读取丢弃同包中 `\r\n\r\n` 之后的字节（低中）
+## COR-52 HTTP CONNECT 响应读取丢弃同包中 `\r\n\r\n` 之后的字节（低中）
 
 **位置**：`diting-engine-core/src/outbound/handshake.rs:131-153` `read_status`
 
@@ -442,7 +442,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-51 RateLimiter 令牌桶未处理时间回退，负 elapsed 会扣减令牌并延长限流（低）
+## COR-53 RateLimiter 令牌桶未处理时间回退，负 elapsed 会扣减令牌并延长限流（低）
 
 **位置**：`diting-ratelimit-core/src/limiter.rs:79-95` `Bucket::allow/is_idle`
 
@@ -456,7 +456,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-52 RateLimiter 配置未拒绝 NaN/Infinity rate，令牌计算被污染后永久拒绝（低）
+## COR-54 RateLimiter 配置未拒绝 NaN/Infinity rate，令牌计算被污染后永久拒绝（低）
 
 **位置**：`diting-ratelimit-core/src/limiter.rs:23-33` `Config::normalized`、`diting-ratelimit-core/src/payload.rs:20-30` `decode_config`、`diting-ratelimit-core/src/ffi.rs` configure 路径
 
@@ -474,7 +474,7 @@ FFI 契约漏洞/泄漏；重复下发默认配置时 Safe Browsing 缓存被反
 
 ---
 
-## COR-53 MITM 对多行 Content-Encoding / Accept 头只读取首个值，可能错误解码或跳过注入（低）
+## COR-55 MITM 对多行 Content-Encoding / Accept 头只读取首个值，可能错误解码或跳过注入（低）
 
 **位置**：`diting-runtime/src/mitm/inject.rs:91-114` `inject_html_limited`、`:40-47` `strip_accept_encoding`、`diting-runtime/src/mitm/session.rs:922-934` `response_encoding_is_identity`
 
