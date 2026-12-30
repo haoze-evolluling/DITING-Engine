@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub const DEFAULT_TICK_INTERVAL_MS: i64 = 1000;
+pub const MAX_TRACKED_UIDS: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Delta {
@@ -16,6 +17,7 @@ struct Counters {
     rx_delta: AtomicU64,
     tx_total: AtomicU64,
     rx_total: AtomicU64,
+    last_seen: AtomicU64,
 }
 
 impl Counters {
@@ -25,6 +27,7 @@ impl Counters {
             rx_delta: AtomicU64::new(0),
             tx_total: AtomicU64::new(0),
             rx_total: AtomicU64::new(0),
+            last_seen: AtomicU64::new(0),
         }
     }
 
@@ -40,6 +43,10 @@ impl Counters {
             self.rx_total.fetch_add(bytes, Ordering::Relaxed);
         }
     }
+
+    fn touch(&self, seq: u64) {
+        self.last_seen.fetch_max(seq, Ordering::Relaxed);
+    }
 }
 
 struct State {
@@ -49,6 +56,7 @@ struct State {
 
 pub struct TrafficTracker {
     state: RwLock<State>,
+    clock: AtomicU64,
 }
 
 impl TrafficTracker {
@@ -58,6 +66,7 @@ impl TrafficTracker {
                 uids: HashMap::new(),
                 interval_ms: DEFAULT_TICK_INTERVAL_MS,
             }),
+            clock: AtomicU64::new(0),
         }
     }
 
@@ -65,19 +74,34 @@ impl TrafficTracker {
         if uid <= 0 || (tx <= 0 && rx <= 0) {
             return;
         }
+        let seq = self.clock.fetch_add(1, Ordering::Relaxed);
         {
             let state = self.read();
             if let Some(counters) = state.uids.get(&uid) {
                 counters.add(tx, rx);
+                counters.touch(seq);
                 return;
             }
         }
         let mut state = self.write();
-        state
-            .uids
-            .entry(uid)
-            .or_insert_with(Counters::new)
-            .add(tx, rx);
+        if let Some(counters) = state.uids.get(&uid) {
+            counters.add(tx, rx);
+            counters.touch(seq);
+            return;
+        }
+        if state.uids.len() >= MAX_TRACKED_UIDS {
+            let oldest = state
+                .uids
+                .iter()
+                .map(|(uid, counters)| (counters.last_seen.load(Ordering::Relaxed), *uid))
+                .min();
+            if let Some((_, oldest)) = oldest {
+                state.uids.remove(&oldest);
+            }
+        }
+        let counters = state.uids.entry(uid).or_insert_with(Counters::new);
+        counters.add(tx, rx);
+        counters.touch(seq);
     }
 
     pub fn tick(&self) -> Vec<Delta> {

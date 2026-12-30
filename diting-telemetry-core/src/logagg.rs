@@ -85,6 +85,16 @@ impl LogAggregator {
         (items, state.items.len())
     }
 
+    pub fn discard_pending(&self) -> usize {
+        let mut state = self.lock();
+        let count = state.items.len();
+        if count > 0 {
+            state.items.clear();
+            self.dropped.fetch_add(count as u64, Ordering::Relaxed);
+        }
+        count
+    }
+
     pub fn pending(&self) -> usize {
         self.lock().items.len()
     }

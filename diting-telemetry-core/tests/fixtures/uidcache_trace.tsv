@@ -14,8 +14,8 @@ flow	len							3100000000			5
 flow	fill						1024	10000000000	5000		1024
 flow	lookup	4:10.0.0.2	60000	4:1.1.1.1	443	6		13000000000	6000	6000	1
 flow	fill						1024	20000000000	7000		1024
-flow	lookup	4:10.0.0.2	60001	4:1.1.1.1	443	6		21000000000	8000	8000	1
-flow	len							21000000000			1
+flow	lookup	4:10.0.0.2	60001	4:1.1.1.1	443	6		21000000000	8000	8000	1024
+flow	len							21000000000			1024
 package	lookup						10001	100000000000	com.example.app	com.example.app	1
 package	lookup						10001	130000000000	com.changed	com.example.app	1
 package	lookup						10001	160000000000	com.example.app	com.example.app	1

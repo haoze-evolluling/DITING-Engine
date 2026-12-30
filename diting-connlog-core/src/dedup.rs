@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::key::build_key;
@@ -7,6 +7,7 @@ pub const MAX_ENTRIES: usize = 8192;
 
 struct State {
     seen: HashSet<String>,
+    order: VecDeque<String>,
     cleared: u64,
 }
 
@@ -14,6 +15,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             seen: HashSet::with_capacity(MAX_ENTRIES),
+            order: VecDeque::with_capacity(MAX_ENTRIES),
             cleared: 0,
         }
     }
@@ -47,20 +49,24 @@ impl ConnLogDedup {
             return true;
         }
         if state.seen.len() >= MAX_ENTRIES {
-            state.seen = HashSet::with_capacity(MAX_ENTRIES);
+            if let Some(oldest) = state.order.pop_front() {
+                state.seen.remove(&oldest);
+            }
             state.cleared += 1;
         }
-        state.seen.insert(key);
+        state.seen.insert(key.clone());
+        state.order.push_back(key);
         false
     }
 
     pub fn reset(&self) {
         let mut state = self.lock();
         state.seen = HashSet::with_capacity(MAX_ENTRIES);
+        state.order = VecDeque::with_capacity(MAX_ENTRIES);
     }
 
     pub fn size(&self) -> u32 {
-        self.lock().seen.len() as u32
+        u32::try_from(self.lock().seen.len()).unwrap_or(u32::MAX)
     }
 
     pub fn cleared(&self) -> u64 {

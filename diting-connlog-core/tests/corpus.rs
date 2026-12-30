@@ -4,7 +4,7 @@ const KEYS: &str = include_str!("fixtures/keys.tsv");
 const TRACE: &str = include_str!("fixtures/dedup_trace.tsv");
 
 #[test]
-fn the_key_corpus_matches_the_old_builder() {
+fn the_key_corpus_matches_the_key_builder() {
     let mut rows = 0;
     for line in KEYS.lines().skip(1) {
         if line.is_empty() {

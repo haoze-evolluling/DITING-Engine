@@ -195,3 +195,37 @@ async fn cancelling_a_serving_session_joins_drivers_and_clears_its_pool() {
         .unwrap_or_else(|error| error.into_inner())
         .is_none());
 }
+
+#[tokio::test]
+async fn completed_driver_tasks_are_reaped_before_new_spawns() {
+    let engine = Arc::new(Engine::new());
+    let session = Session::new(SessionConfig {
+        engine,
+        host: "reap.test".to_string(),
+        package: "reap.app".to_string(),
+        protocol: Protocol::Https,
+        port: 443,
+        route: Route::Direct,
+        dialer: None,
+    });
+    let finished = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&finished);
+    session.spawn_driver(async move {
+        flag.store(true, Ordering::Release);
+    });
+    while !finished.load(Ordering::Acquire) {
+        tokio::task::yield_now().await;
+    }
+    tokio::task::yield_now().await;
+
+    session.spawn_driver(std::future::pending::<()>());
+    let tasks = session
+        .tasks
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    assert_eq!(
+        tasks.len(),
+        1,
+        "the finished driver is reaped before spawning"
+    );
+}

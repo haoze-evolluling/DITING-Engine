@@ -15,7 +15,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::JoinSet;
 
 use crate::engine::Engine;
 use crate::mitm::activity::{guarded, idle_watch, Activity, ActivityGuard};
@@ -32,6 +32,7 @@ use crate::outbound::Route;
 
 pub use crate::mitm::activity::SESSION_IDLE_TIMEOUT;
 const MAX_IDLE_PER_KEY: usize = 2;
+const MAX_UPGRADES: usize = 256;
 
 pub type RequestBody = http_body_util::combinators::UnsyncBoxBody<Bytes, BoxError>;
 pub trait UpstreamStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -157,7 +158,7 @@ pub struct Session {
     key_locks: StdMutex<HashMap<PoolKey, Arc<tokio::sync::Mutex<()>>>>,
     ready: StdMutex<Option<Ready>>,
     tasks: StdMutex<JoinSet<()>>,
-    upgrades: StdMutex<Vec<JoinHandle<()>>>,
+    upgrades: StdMutex<JoinSet<()>>,
     shutdown: watch::Sender<bool>,
     idle_timeout: Duration,
     request_header_timeout: Duration,
@@ -189,7 +190,7 @@ impl Session {
             key_locks: StdMutex::new(HashMap::new()),
             ready: StdMutex::new(None),
             tasks: StdMutex::new(JoinSet::new()),
-            upgrades: StdMutex::new(Vec::new()),
+            upgrades: StdMutex::new(JoinSet::new()),
             shutdown,
             idle_timeout: limits.session_idle_timeout(),
             request_header_timeout: limits.request_header_timeout(),
@@ -250,20 +251,21 @@ impl Session {
             self.shutdown_async().await;
             return Ok(());
         }
-        let upgrades =
-            std::mem::take(&mut *self.upgrades.lock().unwrap_or_else(|e| e.into_inner()));
-        let mut pending = upgrades.into_iter();
-        while let Some(mut upgrade) = pending.next() {
+        let mut upgrades = {
+            let mut slot = self.upgrades.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *slot, JoinSet::new())
+        };
+        loop {
             let mut waiter = cancel.clone();
             tokio::select! {
-                _ = &mut upgrade => {}
-                _ = wait_cancel(&mut waiter) => {
-                    upgrade.abort();
-                    let _ = upgrade.await;
-                    for rest in pending {
-                        rest.abort();
-                        let _ = rest.await;
+                joined = upgrades.join_next() => {
+                    if joined.is_none() {
+                        break;
                     }
+                }
+                _ = wait_cancel(&mut waiter) => {
+                    upgrades.abort_all();
+                    while upgrades.join_next().await.is_some() {}
                     break;
                 }
             }
@@ -329,24 +331,23 @@ impl Session {
         let _ = self.shutdown.send(true);
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.ready.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        let upgrades: Vec<JoinHandle<()>> = self
-            .upgrades
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .drain(..)
-            .collect();
-        for task in &upgrades {
-            task.abort();
-        }
-        for task in upgrades {
-            let _ = task.await;
-        }
+        let mut upgrades = {
+            let mut slot = self.upgrades.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut *slot, JoinSet::new())
+        };
+        upgrades.abort_all();
+        while upgrades.join_next().await.is_some() {}
         let mut tasks = {
             let mut slot = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *slot, JoinSet::new())
         };
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
+    }
+
+    fn reap_tasks(&self) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        while tasks.try_join_next().is_some() {}
     }
 
     fn spawn_driver(&self, future: impl Future<Output = ()> + Send + 'static) {
@@ -361,6 +362,7 @@ impl Session {
             }
         };
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        while tasks.try_join_next().is_some() {}
         tasks.spawn(task);
     }
 
@@ -371,7 +373,7 @@ impl Session {
         upstream_upgrade: hyper::upgrade::OnUpgrade,
     ) {
         let mut shutdown = self.shutdown.subscribe();
-        let task = tokio::spawn(async move {
+        let task = async move {
             let _keep = upgrade_conn;
             let relay = async {
                 let (Ok(client), Ok(upstream)) = tokio::join!(client_upgrade, upstream_upgrade)
@@ -386,11 +388,13 @@ impl Session {
                 _ = async { let _ = shutdown.changed().await; } => {}
                 _ = relay => {}
             }
-        });
-        self.upgrades
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(task);
+        };
+        let mut upgrades = self.upgrades.lock().unwrap_or_else(|e| e.into_inner());
+        while upgrades.try_join_next().is_some() {}
+        if upgrades.len() >= MAX_UPGRADES {
+            return;
+        }
+        upgrades.spawn(task);
     }
 
     fn key_lock(&self, key: &PoolKey) -> Arc<tokio::sync::Mutex<()>> {
@@ -512,6 +516,7 @@ impl Session {
     }
 
     async fn handle(&self, mut request: Request<Incoming>) -> Response<ResponseBody> {
+        self.reap_tasks();
         let snapshot = self.settings().snapshot();
         let limits = snapshot.limits.clone();
         let (host, port) = target(&request, &self.host, self.key.port);
@@ -869,9 +874,7 @@ impl Drop for Session {
             tasks.abort_all();
         }
         if let Ok(mut upgrades) = self.upgrades.lock() {
-            for task in upgrades.drain(..) {
-                task.abort();
-            }
+            upgrades.abort_all();
         }
     }
 }

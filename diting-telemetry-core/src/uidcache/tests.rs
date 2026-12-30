@@ -44,7 +44,7 @@ fn the_flow_key_truncates_like_the_go_struct_assignment() {
 }
 
 #[test]
-fn the_flow_cache_prunes_expired_rows_before_resetting() {
+fn the_flow_cache_prunes_expired_rows_and_evicts_only_the_oldest_live_entry() {
     let cache = FlowUidCache::new();
     for index in 0..FLOW_UID_CACHE_MAX_ENTRIES {
         cache.store(key(index as i32), 1000, 0);
@@ -52,13 +52,15 @@ fn the_flow_cache_prunes_expired_rows_before_resetting() {
     assert_eq!(cache.len(), FLOW_UID_CACHE_MAX_ENTRIES as u32);
 
     cache.store(key(100_000), 2000, 1_000_000_000);
-    assert_eq!(cache.len(), 1);
-    assert_eq!(cache.lookup(&key(100_000), 1_000_000_001), Some(2000));
-
-    for index in 0..FLOW_UID_CACHE_MAX_ENTRIES - 1 {
-        cache.store(key(index as i32), 1000, 0);
-    }
     assert_eq!(cache.len(), FLOW_UID_CACHE_MAX_ENTRIES as u32);
+    assert_eq!(cache.lookup(&key(100_000), 1_000_000_001), Some(2000));
+    assert_eq!(cache.lookup(&key(0), 1_000_000_001), None, "oldest evicted");
+    assert_eq!(
+        cache.lookup(&key(1), 1_000_000_001),
+        Some(1000),
+        "newer entries survive"
+    );
+
     cache.store(key(200_000), 3000, 3_000_000_000);
     assert_eq!(cache.len(), 1);
     assert_eq!(cache.lookup(&key(200_000), 3_000_000_001), Some(3000));
@@ -85,7 +87,7 @@ fn empty_package_names_are_not_cached() {
 }
 
 #[test]
-fn the_package_cache_resets_at_its_cap_without_pruning() {
+fn the_package_cache_evicts_the_oldest_entry_at_its_cap() {
     let cache = UidPackageCache::new();
     for uid in 0..UID_PACKAGE_CACHE_MAX_ENTRIES {
         cache.store(uid as i32, "com.example", 0);
@@ -93,7 +95,15 @@ fn the_package_cache_resets_at_its_cap_without_pruning() {
     assert_eq!(cache.len(), UID_PACKAGE_CACHE_MAX_ENTRIES as u32);
 
     cache.store(9999, "com.late", 1);
-    assert_eq!(cache.len(), 1);
-    assert_eq!(cache.lookup(0, 1), None);
+    assert_eq!(cache.len(), UID_PACKAGE_CACHE_MAX_ENTRIES as u32);
+    assert_eq!(cache.lookup(0, 1), None, "oldest entry evicted");
+    assert_eq!(cache.lookup(1, 1), Some("com.example".into()));
     assert_eq!(cache.lookup(9999, 1), Some("com.late".into()));
+
+    cache.store(12_345, "com.fresh", 60_000_000_002);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(
+        cache.lookup(12_345, 60_000_000_002),
+        Some("com.fresh".into())
+    );
 }

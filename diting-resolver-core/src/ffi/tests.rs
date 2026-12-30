@@ -206,3 +206,24 @@ fn negative_rtt_and_elapsed_are_rejected() {
         diting_resolver_free(handle);
     }
 }
+
+#[test]
+fn extreme_failure_weight_and_timestamps_stay_bounded_through_the_abi() {
+    let handle = diting_resolver_new();
+    unsafe {
+        assert_eq!(
+            diting_resolver_record_failure(handle, u32::MAX, i64::MAX),
+            1
+        );
+        assert_eq!(diting_resolver_failure_count(handle), u32::MAX);
+        assert!(diting_resolver_score(handle, i64::MIN) >= 0);
+        assert_eq!(diting_resolver_allow_attempt(handle, i64::MIN), 0);
+        assert_eq!(
+            diting_resolver_record_success(handle, i64::MAX, i64::MIN),
+            1
+        );
+        assert_eq!(diting_resolver_failure_count(handle), 0);
+        assert!(diting_resolver_score(handle, 0) >= 0);
+        diting_resolver_free(handle);
+    }
+}

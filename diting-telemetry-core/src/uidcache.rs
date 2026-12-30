@@ -54,22 +54,30 @@ impl FlowKey {
 struct FlowEntry {
     uid: i32,
     expires_ns: i64,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct FlowState {
+    entries: HashMap<FlowKey, FlowEntry>,
+    next_seq: u64,
 }
 
 pub struct FlowUidCache {
-    entries: Mutex<HashMap<FlowKey, FlowEntry>>,
+    state: Mutex<FlowState>,
 }
 
 impl FlowUidCache {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(FlowState::default()),
         }
     }
 
     pub fn lookup(&self, key: &FlowKey, now_ns: i64) -> Option<i32> {
-        let entries = self.lock();
-        entries
+        let state = self.lock();
+        state
+            .entries
             .get(key)
             .filter(|entry| now_ns < entry.expires_ns)
             .map(|entry| entry.uid)
@@ -81,34 +89,43 @@ impl FlowUidCache {
         } else {
             FLOW_UID_CACHE_TTL_NS
         };
-        let mut entries = self.lock();
-        if entries.len() >= FLOW_UID_CACHE_MAX_ENTRIES {
-            entries.retain(|_, entry| now_ns < entry.expires_ns);
-            if entries.len() >= FLOW_UID_CACHE_MAX_ENTRIES {
-                entries.clear();
+        let mut state = self.lock();
+        if state.entries.len() >= FLOW_UID_CACHE_MAX_ENTRIES && !state.entries.contains_key(&key) {
+            state.entries.retain(|_, entry| now_ns < entry.expires_ns);
+            while state.entries.len() >= FLOW_UID_CACHE_MAX_ENTRIES {
+                let oldest = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(key, _)| *key);
+                let Some(oldest) = oldest else {
+                    break;
+                };
+                state.entries.remove(&oldest);
             }
         }
-        entries.insert(
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.entries.insert(
             key,
             FlowEntry {
                 uid,
                 expires_ns: now_ns.saturating_add(ttl),
+                seq,
             },
         );
     }
 
     pub fn len(&self) -> u32 {
-        u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
+        u32::try_from(self.lock().entries.len()).unwrap_or(u32::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<FlowKey, FlowEntry>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    fn lock(&self) -> MutexGuard<'_, FlowState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -121,22 +138,30 @@ impl Default for FlowUidCache {
 struct PackageEntry {
     name: String,
     expires_ns: i64,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct PackageState {
+    entries: HashMap<i32, PackageEntry>,
+    next_seq: u64,
 }
 
 pub struct UidPackageCache {
-    entries: Mutex<HashMap<i32, PackageEntry>>,
+    state: Mutex<PackageState>,
 }
 
 impl UidPackageCache {
     pub fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(PackageState::default()),
         }
     }
 
     pub fn lookup(&self, uid: i32, now_ns: i64) -> Option<String> {
-        let entries = self.lock();
-        entries
+        let state = self.lock();
+        state
+            .entries
             .get(&uid)
             .filter(|entry| now_ns < entry.expires_ns)
             .map(|entry| entry.name.clone())
@@ -146,31 +171,44 @@ impl UidPackageCache {
         if name.is_empty() {
             return;
         }
-        let mut entries = self.lock();
-        if entries.len() >= UID_PACKAGE_CACHE_MAX_ENTRIES {
-            entries.clear();
+        let mut state = self.lock();
+        if state.entries.len() >= UID_PACKAGE_CACHE_MAX_ENTRIES && !state.entries.contains_key(&uid)
+        {
+            state.entries.retain(|_, entry| now_ns < entry.expires_ns);
+            while state.entries.len() >= UID_PACKAGE_CACHE_MAX_ENTRIES {
+                let oldest = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(uid, _)| *uid);
+                let Some(oldest) = oldest else {
+                    break;
+                };
+                state.entries.remove(&oldest);
+            }
         }
-        entries.insert(
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.entries.insert(
             uid,
             PackageEntry {
                 name: name.to_string(),
                 expires_ns: now_ns.saturating_add(UID_PACKAGE_CACHE_TTL_NS),
+                seq,
             },
         );
     }
 
     pub fn len(&self) -> u32 {
-        u32::try_from(self.lock().len()).unwrap_or(u32::MAX)
+        u32::try_from(self.lock().entries.len()).unwrap_or(u32::MAX)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<i32, PackageEntry>> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+    fn lock(&self) -> MutexGuard<'_, PackageState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 

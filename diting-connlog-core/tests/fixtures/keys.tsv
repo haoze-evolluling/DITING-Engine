@@ -1,8 +1,8 @@
 prefix	app	dest	port	protocol	reason	key
-	com.example.app	1.2.3.4	443	6		com.example.app|1.2.3.4|443|6
-blk|	com.example.app	1.2.3.4	443	6	uid_blocked	blk|com.example.app|1.2.3.4|443|6|uid_blocked
-	unknown	2001:db8::1	53	17		unknown|2001:db8::1|53|17
-	uid:1000	::1	8080	6		uid:1000|::1|8080|6
-			0	0		||0|0
-	名字	例子.cn	65535	17	原因|带竖线	名字|例子.cn|65535|17|原因|带竖线
-blk|	a|b	c|d	1	6	x	blk|a|b|c|d|1|6|x
+	com.example.app	1.2.3.4	443	6		0:|15:com.example.app|7:1.2.3.4|443|6
+blk|	com.example.app	1.2.3.4	443	6	uid_blocked	4:blk||15:com.example.app|7:1.2.3.4|443|6|11:uid_blocked
+	unknown	2001:db8::1	53	17		0:|7:unknown|11:2001:db8::1|53|17
+	uid:1000	::1	8080	6		0:|8:uid:1000|3:::1|8080|6
+			0	0		0:|0:|0:|0|0
+	名字	例子.cn	65535	17	原因|带竖线	0:|6:名字|9:例子.cn|65535|17|16:原因|带竖线
+blk|	a|b	c|d	1	6	x	4:blk||3:a|b|3:c|d|1|6|1:x

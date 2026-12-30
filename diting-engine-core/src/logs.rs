@@ -111,10 +111,18 @@ impl Logs {
     }
 
     pub fn set_sink(&self, sink: Option<Arc<dyn EventSink>>) {
+        let has_sink = sink.is_some();
+        if !has_sink {
+            self.wanted.store(false, Ordering::Release);
+            self.flush();
+        }
         let wanted = sink.as_ref().is_some_and(|sink| sink.wants_batch());
-        self.wanted.store(wanted, Ordering::Release);
         if let Ok(mut current) = self.sink.write() {
             *current = sink;
+        }
+        self.wanted.store(wanted, Ordering::Release);
+        if has_sink && self.aggregator.pending() > 0 {
+            let _ = self.wake.send(Wake::Rows);
         }
     }
 
@@ -209,7 +217,12 @@ fn flush_loop(
             }
         }
         if pending >= BATCH_SIZE {
-            emit(&aggregator, &sink, BATCH_SIZE);
+            if emit(&aggregator, &sink, BATCH_SIZE) == 0 {
+                match receiver.recv_timeout(FLUSH_INTERVAL) {
+                    Ok(Wake::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                    Ok(Wake::Rows) | Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
             continue;
         }
         match receiver.recv_timeout(FLUSH_INTERVAL) {
@@ -223,6 +236,10 @@ fn flush_loop(
     }
     if stopped.load(Ordering::Acquire) {
         while emit(&aggregator, &sink, BATCH_SIZE) == BATCH_SIZE {}
+        let sink_missing = sink.read().ok().and_then(|sink| sink.clone()).is_none();
+        if sink_missing {
+            aggregator.discard_pending();
+        }
     }
 }
 
@@ -231,14 +248,15 @@ fn emit(
     sink: &Arc<RwLock<Option<Arc<dyn EventSink>>>>,
     max: usize,
 ) -> usize {
+    let target = sink.read().ok().and_then(|sink| sink.clone());
+    let Some(target) = target else {
+        return 0;
+    };
     let (rows, _) = aggregator.drain(max);
     if rows.is_empty() {
         return 0;
     }
-    let target = sink.read().ok().and_then(|sink| sink.clone());
-    if let Some(target) = target {
-        target.batch(&batch_payload(&rows));
-    }
+    target.batch(&batch_payload(&rows));
     rows.len()
 }
 
@@ -545,5 +563,58 @@ mod tests {
         logs.push(item("dropped.test"));
         assert_eq!(logs.pending(), 0);
         assert!(!logs.has_sink());
+    }
+
+    #[test]
+    fn emit_without_a_sink_keeps_rows_pending() {
+        let logs = Logs::new();
+        logs.aggregator.push(item("pending.test"));
+        assert_eq!(logs.pending(), 1);
+        assert_eq!(emit(&logs.aggregator, &logs.sink, BATCH_SIZE), 0);
+        assert_eq!(logs.pending(), 1);
+        assert_eq!(logs.dropped(), 0);
+    }
+
+    #[test]
+    fn removing_the_sink_flushes_pending_rows_to_the_old_sink() {
+        let logs = Logs::new();
+        let recorder = Arc::new(Recorder::default());
+        logs.set_sink(Some(recorder.clone()));
+        for index in 0..3 {
+            logs.push(item(&format!("pending{index}.test")));
+        }
+        logs.set_sink(None);
+        assert!(!logs.has_sink());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let rows: usize = recorder
+                .batches
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|batch| decode_batch(batch).len())
+                .sum();
+            if rows == 3 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pending rows were flushed to the old sink"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(logs.pending(), 0);
+    }
+
+    #[test]
+    fn stopping_without_a_sink_counts_pending_rows_as_dropped() {
+        let mut logs = Logs::new();
+        logs.aggregator.push(item("dropped0.test"));
+        logs.aggregator.push(item("dropped1.test"));
+        assert_eq!(logs.pending(), 2);
+        logs.stop();
+        assert_eq!(logs.pending(), 0);
+        assert_eq!(logs.dropped(), 2);
     }
 }

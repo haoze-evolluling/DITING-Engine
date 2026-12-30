@@ -55,6 +55,18 @@ fn drain_is_fifo_and_reports_the_remainder() {
 }
 
 #[test]
+fn discarding_pending_rows_counts_them_as_dropped() {
+    let aggregator = LogAggregator::new();
+    aggregator.push(item("d0.example"));
+    aggregator.push(item("d1.example"));
+    assert_eq!(aggregator.discard_pending(), 2);
+    assert_eq!(aggregator.pending(), 0);
+    assert_eq!(aggregator.dropped(), 2);
+    assert_eq!(aggregator.discard_pending(), 0);
+    assert_eq!(aggregator.dropped(), 2);
+}
+
+#[test]
 fn a_push_that_reaches_a_full_batch_asks_for_a_flush() {
     let aggregator = LogAggregator::new();
     for index in 0..BATCH_SIZE - 1 {

@@ -73,3 +73,25 @@ fn only_uids_with_traffic_appear_in_a_tick() {
     assert_eq!(tracker.unique_uids(), 2);
     assert!(tracker.tick().is_empty());
 }
+
+#[test]
+fn the_uid_table_is_bounded_and_evicts_the_least_recently_active_entry() {
+    let tracker = TrafficTracker::new();
+    for uid in 1..=MAX_TRACKED_UIDS as i32 {
+        tracker.record(uid, 1, 0);
+    }
+    assert_eq!(tracker.unique_uids(), MAX_TRACKED_UIDS as u32);
+
+    tracker.record(1, 1, 0);
+    let fresh = MAX_TRACKED_UIDS as i32 + 1;
+    tracker.record(fresh, 2, 0);
+
+    assert_eq!(tracker.unique_uids(), MAX_TRACKED_UIDS as u32);
+    assert_eq!(tracker.totals(1), Some((2, 0)), "the touched uid stays");
+    assert_eq!(
+        tracker.totals(2),
+        None,
+        "the least recently active uid is evicted"
+    );
+    assert_eq!(tracker.totals(fresh), Some((2, 0)));
+}

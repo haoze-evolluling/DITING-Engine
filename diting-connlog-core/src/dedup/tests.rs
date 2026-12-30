@@ -25,7 +25,7 @@ fn reset_empties_the_set_but_keeps_the_overflow_counter() {
         dedup.mark("", "app", "dest", index as i32, 6, "");
     }
     assert_eq!(dedup.cleared(), 1);
-    assert_eq!(dedup.size(), 1);
+    assert_eq!(dedup.size(), MAX_ENTRIES as u32);
 
     dedup.reset();
     assert_eq!(dedup.size(), 0);
@@ -46,6 +46,17 @@ fn the_set_never_grows_past_the_bound() {
     assert_eq!(dedup.cleared(), 0);
 
     assert!(!dedup.mark("", "app", "dest", MAX_ENTRIES as i32, 6, ""));
-    assert_eq!(dedup.size(), 1);
+    assert_eq!(dedup.size(), MAX_ENTRIES as u32);
     assert_eq!(dedup.cleared(), 1);
+
+    assert!(
+        !dedup.mark("", "app", "dest", 0, 6, ""),
+        "the oldest entry was evicted"
+    );
+    assert_eq!(dedup.size(), MAX_ENTRIES as u32);
+    assert_eq!(dedup.cleared(), 2);
+    assert!(
+        dedup.mark("", "app", "dest", MAX_ENTRIES as i32, 6, ""),
+        "the newest entry stays"
+    );
 }
