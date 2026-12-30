@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -101,16 +101,37 @@ impl CertStore {
         let key_path = Path::new(cert_dir).join(super::CA_KEY_FILE);
         let now = super::now_ms() / 1000;
 
-        let mut failure = None;
         let marker = Path::new(cert_dir).join(CA_SAVE_MARKER);
+        let marker_exists = marker.is_file();
+        let marker_nonce = fs::read_to_string(&marker)
+            .ok()
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+
+        let mut failure = None;
         if cert_path.is_file() && key_path.is_file() {
             match load(&cert_path, &key_path, now) {
                 Ok(authority) => {
-                    let _ = fs::remove_file(&marker);
+                    cleanup_saved_transaction(
+                        &cert_path,
+                        &key_path,
+                        &marker,
+                        marker_nonce.as_deref(),
+                    );
                     return Ok((CertStore::new(authority), CaStatus::Loaded));
                 }
                 Err(error) => failure = Some(error),
             }
+        }
+        if marker_exists {
+            if let Some(nonce) = marker_nonce.as_deref() {
+                if let Some(authority) = recover_save_transaction(&cert_path, &key_path, nonce, now)
+                {
+                    cleanup_saved_transaction(&cert_path, &key_path, &marker, Some(nonce));
+                    return Ok((CertStore::new(authority), CaStatus::Loaded));
+                }
+            }
+            cleanup_saved_transaction(&cert_path, &key_path, &marker, marker_nonce.as_deref());
         }
 
         let generated =
@@ -389,6 +410,72 @@ fn load(cert_path: &Path, key_path: &Path, now_unix: i64) -> Result<CertAuthorit
 
 const CA_SAVE_MARKER: &str = ".ca-save.txn";
 
+fn sidecar(path: &Path, nonce: &str, tag: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.{nonce}.{tag}"))
+}
+
+fn write_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = fs::File::create(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    set_mode(path, mode);
+    Ok(())
+}
+
+fn remove_if_exists(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn cleanup_saved_transaction(
+    cert_path: &Path,
+    key_path: &Path,
+    marker: &Path,
+    nonce: Option<&str>,
+) {
+    let _ = fs::remove_file(marker);
+    if let Some(nonce) = nonce {
+        for tag in ["tmp", "bak"] {
+            let _ = fs::remove_file(sidecar(cert_path, nonce, tag));
+            let _ = fs::remove_file(sidecar(key_path, nonce, tag));
+        }
+    }
+}
+
+fn recover_save_transaction(
+    cert_path: &Path,
+    key_path: &Path,
+    nonce: &str,
+    now_unix: i64,
+) -> Option<CertAuthority> {
+    let cert_bak = sidecar(cert_path, nonce, "bak");
+    let key_bak = sidecar(key_path, nonce, "bak");
+    let mut restored = false;
+    if cert_bak.is_file() {
+        let bytes = fs::read(&cert_bak).ok()?;
+        restore_file(cert_path, &bytes, CA_CERT_MODE).ok()?;
+        restored = true;
+    }
+    if key_bak.is_file() {
+        let bytes = fs::read(&key_bak).ok()?;
+        restore_file(key_path, &bytes, CA_KEY_MODE).ok()?;
+        restored = true;
+    }
+    if !restored || !cert_path.is_file() || !key_path.is_file() {
+        return None;
+    }
+    load(cert_path, key_path, now_unix).ok()
+}
+
 fn save(
     cert_dir: &str,
     cert_path: &Path,
@@ -398,59 +485,64 @@ fn save(
 ) -> Result<(), String> {
     fs::create_dir_all(cert_dir).map_err(|error| format!("create {cert_dir}: {error}"))?;
     let nonce = format!("{}.{}", std::process::id(), super::now_ms());
-    let cert_tmp = cert_path.with_extension(format!("crt.{nonce}.tmp"));
-    let key_tmp = key_path.with_extension(format!("key.{nonce}.tmp"));
+    let cert_tmp = sidecar(cert_path, &nonce, "tmp");
+    let key_tmp = sidecar(key_path, &nonce, "tmp");
+    let cert_bak = sidecar(cert_path, &nonce, "bak");
+    let key_bak = sidecar(key_path, &nonce, "bak");
     let marker = Path::new(cert_dir).join(CA_SAVE_MARKER);
     let old_cert = fs::read(cert_path).ok();
     let old_key = fs::read(key_path).ok();
     let result = (|| {
-        fs::write(&cert_tmp, cert_pem).map_err(|error| format!("write CA cert: {error}"))?;
-        fs::write(&key_tmp, key_pem).map_err(|error| format!("write CA key: {error}"))?;
-        set_mode(&cert_tmp, CA_CERT_MODE);
-        set_mode(&key_tmp, CA_KEY_MODE);
-        fs::write(&marker, nonce.as_bytes())
+        write_file(&cert_tmp, cert_pem.as_bytes(), CA_CERT_MODE)
+            .map_err(|error| format!("write CA cert: {error}"))?;
+        write_file(&key_tmp, key_pem.as_bytes(), CA_KEY_MODE)
+            .map_err(|error| format!("write CA key: {error}"))?;
+        if let Some(bytes) = old_cert.as_deref() {
+            write_file(&cert_bak, bytes, CA_CERT_MODE)
+                .map_err(|error| format!("backup CA cert: {error}"))?;
+        }
+        if let Some(bytes) = old_key.as_deref() {
+            write_file(&key_bak, bytes, CA_KEY_MODE)
+                .map_err(|error| format!("backup CA key: {error}"))?;
+        }
+        write_file(&marker, nonce.as_bytes(), 0o600)
             .map_err(|error| format!("write CA marker: {error}"))?;
         atomic_replace(&key_tmp, key_path).map_err(|error| format!("rename CA key: {error}"))?;
         atomic_replace(&cert_tmp, cert_path).map_err(|error| format!("rename CA cert: {error}"))?;
         Ok::<(), String>(())
     })();
     if result.is_err() {
-        if let Some(bytes) = old_key.as_deref() {
-            let _ = restore_file(key_path, bytes, CA_KEY_MODE);
+        let restored_key = match old_key.as_deref() {
+            Some(bytes) => restore_file(key_path, bytes, CA_KEY_MODE).is_ok(),
+            None => remove_if_exists(key_path),
+        };
+        let restored_cert = match old_cert.as_deref() {
+            Some(bytes) => restore_file(cert_path, bytes, CA_CERT_MODE).is_ok(),
+            None => remove_if_exists(cert_path),
+        };
+        if restored_key && restored_cert {
+            cleanup_saved_transaction(cert_path, key_path, &marker, Some(nonce.as_str()));
+        } else {
+            let _ = fs::remove_file(&cert_tmp);
+            let _ = fs::remove_file(&key_tmp);
         }
-        if let Some(bytes) = old_cert.as_deref() {
-            let _ = restore_file(cert_path, bytes, CA_CERT_MODE);
-        }
+        return result;
     }
-    let _ = fs::remove_file(&cert_tmp);
-    let _ = fs::remove_file(&key_tmp);
-    if result.is_ok() {
-        let _ = fs::remove_file(&marker);
-    }
+    cleanup_saved_transaction(cert_path, key_path, &marker, Some(nonce.as_str()));
     result
 }
 
 fn restore_file(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let temp = path.with_extension(format!("restore.{}", std::process::id()));
-    fs::write(&temp, bytes)?;
-    set_mode(&temp, mode);
+    let nonce = format!("{}.{}", std::process::id(), super::now_ms());
+    let temp = sidecar(path, &nonce, "restore");
+    write_file(&temp, bytes, mode)?;
     let result = atomic_replace(&temp, path);
     let _ = fs::remove_file(&temp);
     result
 }
 
 fn atomic_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(first) => {
-            if to.exists() {
-                fs::remove_file(to)?;
-                fs::rename(from, to)
-            } else {
-                Err(first)
-            }
-        }
-    }
+    fs::rename(from, to)
 }
 
 #[cfg(unix)]
@@ -657,6 +749,72 @@ mod tests {
         }
         assert_eq!(store.minted_count(), hosts.len() as u64);
         assert_eq!(store.cached_len(), hosts.len());
+    }
+
+    #[test]
+    fn a_crashed_key_replacement_is_rolled_back_from_the_save_marker() {
+        let dir = scratch("txn-rollback");
+        let (first, status) = CertStore::load_or_generate(&dir).expect("generate");
+        assert_eq!(status, CaStatus::Generated);
+        let cert_path = Path::new(&dir).join(super::super::CA_CERT_FILE);
+        let key_path = Path::new(&dir).join(super::super::CA_KEY_FILE);
+        let original_cert = fs::read(&cert_path).expect("read cert");
+        let original_key = fs::read(&key_path).expect("read key");
+        let original_pem = first.ca_pem().to_string();
+
+        let other = CertAuthority::generate(super::super::now_ms() / 1000).expect("other CA");
+        let nonce = "crashed.txn";
+        fs::write(sidecar(&cert_path, nonce, "bak"), &original_cert).expect("cert backup");
+        fs::write(sidecar(&key_path, nonce, "bak"), &original_key).expect("key backup");
+        fs::write(Path::new(&dir).join(CA_SAVE_MARKER), nonce).expect("marker");
+        fs::write(&key_path, &other.ca_key_pem).expect("replace key before crash");
+
+        let (recovered, status) = CertStore::load_or_generate(&dir).expect("recover");
+        assert_eq!(status, CaStatus::Loaded);
+        assert_eq!(
+            recovered.ca_pem(),
+            original_pem,
+            "the installed CA survives the crash"
+        );
+        assert_eq!(fs::read(&cert_path).expect("cert restored"), original_cert);
+        assert_eq!(fs::read(&key_path).expect("key restored"), original_key);
+        assert!(!Path::new(&dir).join(CA_SAVE_MARKER).exists());
+        assert!(!sidecar(&cert_path, nonce, "bak").exists());
+        assert!(!sidecar(&key_path, nonce, "bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_committed_pair_with_a_leftover_marker_is_kept() {
+        let dir = scratch("txn-committed");
+        let (first, _) = CertStore::load_or_generate(&dir).expect("generate");
+        let cert_path = Path::new(&dir).join(super::super::CA_CERT_FILE);
+        let key_path = Path::new(&dir).join(super::super::CA_KEY_FILE);
+        let nonce = "committed.txn";
+        fs::write(sidecar(&cert_path, nonce, "bak"), b"old cert").expect("stale backup");
+        fs::write(sidecar(&key_path, nonce, "bak"), b"old key").expect("stale backup");
+        fs::write(Path::new(&dir).join(CA_SAVE_MARKER), nonce).expect("marker");
+        let (reloaded, status) = CertStore::load_or_generate(&dir).expect("reload");
+        assert_eq!(status, CaStatus::Loaded);
+        assert_eq!(reloaded.ca_pem(), first.ca_pem());
+        assert!(!Path::new(&dir).join(CA_SAVE_MARKER).exists());
+        assert!(!sidecar(&cert_path, nonce, "bak").exists());
+        assert!(!sidecar(&key_path, nonce, "bak").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crashed_first_save_cleans_the_marker_and_regenerates() {
+        let dir = scratch("txn-first");
+        fs::create_dir_all(&dir).expect("create");
+        let key_path = Path::new(&dir).join(super::super::CA_KEY_FILE);
+        fs::write(&key_path, "partial").expect("partial key");
+        fs::write(Path::new(&dir).join(CA_SAVE_MARKER), "first.txn").expect("marker");
+        let (store, status) = CertStore::load_or_generate(&dir).expect("generate");
+        assert_eq!(status, CaStatus::Generated);
+        assert!(!store.ca_pem().is_empty());
+        assert!(!Path::new(&dir).join(CA_SAVE_MARKER).exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

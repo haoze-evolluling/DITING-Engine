@@ -217,6 +217,46 @@ fn pooled_buffers_return_to_the_pool_after_flushing() {
 }
 
 #[test]
+fn a_completed_flush_releases_stale_credit_and_close_removes_the_entry() {
+    let mut net = connected_net();
+    let mut backlog = WriteBacklog::default();
+    let old_credit = Arc::new(Semaphore::new(0));
+    assert!(!backlog.enqueue_owned(key(), vec![1; 512], Some(Arc::clone(&old_credit)), &mut net));
+    assert_eq!(old_credit.available_permits(), 512);
+    assert!(
+        backlog.entries[&key()].credit.is_none(),
+        "a drained entry must not keep the old flow's credit"
+    );
+
+    let new_credit = Arc::new(Semaphore::new(0));
+    assert!(!backlog.enqueue_owned(key(), vec![2; 256], Some(Arc::clone(&new_credit)), &mut net));
+    assert_eq!(
+        new_credit.available_permits(),
+        256,
+        "the reused key adopts the new flow's credit"
+    );
+    assert_eq!(old_credit.available_permits(), 512);
+    backlog.flush_all(&mut net);
+    assert!(backlog.entries.is_empty(), "drained entries are removed");
+}
+
+#[test]
+fn closing_with_pending_data_closes_the_credit_and_flushes_to_completion() {
+    let mut backlog = WriteBacklog::default();
+    let mut net = Netstack::new(Limits::default());
+    let credit = Arc::new(Semaphore::new(0));
+    assert!(!backlog.enqueue_owned(key(), vec![3; 128], Some(Arc::clone(&credit)), &mut net));
+    backlog.close(key(), &mut net);
+    assert!(
+        credit.is_closed(),
+        "the closed write side releases its credit"
+    );
+    assert!(backlog.entries.contains_key(&key()));
+    backlog.forget(&key());
+    assert!(backlog.entries.is_empty());
+}
+
+#[test]
 fn forgotten_and_dropped_backlogs_release_pooled_buffers_and_credit() {
     let pool = Arc::new(crate::buffer_pool::BufferPool::new());
     let mut net = connected_net();

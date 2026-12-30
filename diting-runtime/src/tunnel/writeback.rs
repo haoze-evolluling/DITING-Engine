@@ -89,19 +89,37 @@ impl WriteBacklog {
 
     pub fn close(&mut self, key: TcpKey, net: &mut Netstack) {
         let pool = self.pool.clone();
-        match self.entries.get_mut(&key) {
+        let done = match self.entries.get_mut(&key) {
             Some(entry) => {
                 entry.close_after_pending = true;
                 flush(&key, entry, net, pool.as_deref());
+                entry.data.is_empty() && !entry.close_after_pending
             }
-            None => net.tcp_close_write_now(&key),
+            None => {
+                net.tcp_close_write_now(&key);
+                false
+            }
+        };
+        if done {
+            self.forget(&key);
+        } else if let Some(entry) = self.entries.get_mut(&key) {
+            if let Some(credit) = entry.credit.take() {
+                credit.close();
+            }
         }
     }
 
     pub fn flush_all(&mut self, net: &mut Netstack) {
         let pool = self.pool.clone();
+        let mut finished = Vec::new();
         for (key, entry) in self.entries.iter_mut() {
             flush(key, entry, net, pool.as_deref());
+            if entry.data.is_empty() && !entry.close_after_pending {
+                finished.push(*key);
+            }
+        }
+        for key in finished {
+            self.forget(&key);
         }
     }
 
@@ -160,6 +178,7 @@ fn flush(key: &TcpKey, entry: &mut Entry, net: &mut Netstack, pool: Option<&Buff
                 }
             }
         }
+        entry.credit = None;
         if entry.close_after_pending {
             entry.close_after_pending = false;
             net.tcp_close_write_now(key);

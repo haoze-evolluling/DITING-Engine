@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -8,9 +9,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 use crate::engine::Engine;
-use crate::netstack::TcpKey;
 use crate::tunnel::dnsflow::Inbound;
-use crate::tunnel::queue::{Event, Events};
+use crate::tunnel::queue::{Event, Events, FlowKey};
 use crate::tunnel::writeback::MAX_PENDING_WRITE;
 
 pub const PEEK_SIZE: usize = diting_sniffer_core::tls::MAX_CLIENT_HELLO_SIZE;
@@ -21,8 +21,9 @@ type CreditAcquire =
     Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
 
 pub struct ClientStream {
-    key: TcpKey,
+    flow: FlowKey,
     events: Arc<Events>,
+    terminal: Arc<AtomicBool>,
     rx: mpsc::Receiver<Inbound>,
     engine: Arc<Engine>,
     uid: i32,
@@ -31,7 +32,6 @@ pub struct ClientStream {
     pending: Vec<u8>,
     pending_at: usize,
     eof: bool,
-    closed_write: bool,
     credit: Arc<Semaphore>,
     pending_acquire: Option<CreditAcquire>,
     pending_len: usize,
@@ -41,13 +41,14 @@ impl ClientStream {
     pub fn new(
         engine: Arc<Engine>,
         events: Arc<Events>,
-        key: TcpKey,
+        flow: FlowKey,
         uid: i32,
         rx: mpsc::Receiver<Inbound>,
     ) -> ClientStream {
         ClientStream {
-            key,
+            flow,
             events,
+            terminal: Arc::new(AtomicBool::new(false)),
             rx,
             engine,
             uid,
@@ -56,7 +57,6 @@ impl ClientStream {
             pending: Vec::new(),
             pending_at: 0,
             eof: false,
-            closed_write: false,
             credit: Arc::new(Semaphore::new(MAX_PENDING_WRITE)),
             pending_acquire: None,
             pending_len: 0,
@@ -204,21 +204,22 @@ impl ClientStream {
     }
 
     pub fn close_write(&mut self) {
-        if self.closed_write {
-            return;
+        if !self.terminal.swap(true, Ordering::AcqRel) {
+            self.events.push_command(Event::CloseWrite(self.flow));
         }
-        self.closed_write = true;
-        self.events.push_command(Event::CloseWrite(self.key));
     }
 
-    pub fn abort(&self) {
-        self.events.push_command(Event::Abort(self.key));
+    pub fn abort(&mut self) {
+        if !self.terminal.swap(true, Ordering::AcqRel) {
+            self.events.push_command(Event::Abort(self.flow));
+        }
     }
 
     pub fn abort_handle(&self) -> AbortHandle {
         AbortHandle {
             events: Arc::clone(&self.events),
-            key: self.key,
+            flow: self.flow,
+            terminal: Arc::clone(&self.terminal),
         }
     }
 
@@ -266,12 +267,28 @@ enum Source {
 
 pub struct AbortHandle {
     events: Arc<Events>,
-    key: TcpKey,
+    flow: FlowKey,
+    terminal: Arc<AtomicBool>,
 }
 
 impl AbortHandle {
     pub fn abort(&self) {
-        self.events.push_command(Event::Abort(self.key));
+        self.terminal.store(true, Ordering::Release);
+        self.events.push_command(Event::Abort(self.flow));
+    }
+
+    pub fn close_write(&self) {
+        if !self.terminal.swap(true, Ordering::AcqRel) {
+            self.events.push_command(Event::CloseWrite(self.flow));
+        }
+    }
+}
+
+impl Drop for ClientStream {
+    fn drop(&mut self) {
+        if !self.terminal.swap(true, Ordering::AcqRel) {
+            self.events.push_command(Event::CloseWrite(self.flow));
+        }
     }
 }
 
@@ -376,7 +393,7 @@ impl ClientStream {
         want: usize,
     ) -> Poll<std::io::Result<usize>> {
         let owned = data[..want].to_vec();
-        let event = Event::Write(self.key, owned, Some(Arc::clone(&self.credit)));
+        let event = Event::Write(self.flow, owned, Some(Arc::clone(&self.credit)));
         if !self.events.try_push_command(event) {
             drop(permit);
             return Poll::Ready(Err(write_closed()));
@@ -397,6 +414,7 @@ fn write_closed() -> std::io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::netstack::TcpKey;
     use crate::tunnel::dnsflow::Inbound;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -407,14 +425,91 @@ mod tests {
         )
     }
 
+    fn flow() -> FlowKey {
+        FlowKey::new(key(), 0)
+    }
+
     fn stream(rx: mpsc::Receiver<Inbound>) -> ClientStream {
         ClientStream::new(
             Arc::new(Engine::new()),
             Arc::new(Events::new(4)),
-            key(),
+            flow(),
             1000,
             rx,
         )
+    }
+
+    #[test]
+    fn dropping_a_stream_emits_close_write_once() {
+        let events = Arc::new(Events::new(8));
+        let (_tx, rx) = mpsc::channel(4);
+        let stream = ClientStream::new(
+            Arc::new(Engine::new()),
+            Arc::clone(&events),
+            flow(),
+            1000,
+            rx,
+        );
+        drop(stream);
+        assert!(matches!(
+            events.pop(Duration::ZERO),
+            Some(Event::CloseWrite(event_flow)) if event_flow == flow()
+        ));
+        assert!(events.pop(Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn explicit_terminal_events_suppress_the_drop_event() {
+        for abort in [false, true] {
+            let events = Arc::new(Events::new(8));
+            let (_tx, rx) = mpsc::channel(4);
+            let mut stream = ClientStream::new(
+                Arc::new(Engine::new()),
+                Arc::clone(&events),
+                flow(),
+                1000,
+                rx,
+            );
+            if abort {
+                stream.abort();
+            } else {
+                stream.close_write();
+            }
+            drop(stream);
+            let event = events.pop(Duration::ZERO).expect("one terminal event");
+            match (abort, event) {
+                (true, Event::Abort(event_flow)) | (false, Event::CloseWrite(event_flow)) => {
+                    assert_eq!(event_flow, flow());
+                }
+                other => panic!("unexpected event: {:?}", other.1),
+            }
+            assert!(events.pop(Duration::ZERO).is_none());
+        }
+    }
+
+    #[test]
+    fn an_abort_handle_still_aborts_after_the_stream_has_dropped() {
+        let events = Arc::new(Events::new(8));
+        let (_tx, rx) = mpsc::channel(4);
+        let stream = ClientStream::new(
+            Arc::new(Engine::new()),
+            Arc::clone(&events),
+            flow(),
+            1000,
+            rx,
+        );
+        let handle = stream.abort_handle();
+        drop(stream);
+        handle.abort();
+        assert!(matches!(
+            events.pop(Duration::ZERO),
+            Some(Event::CloseWrite(_))
+        ));
+        assert!(matches!(
+            events.pop(Duration::ZERO),
+            Some(Event::Abort(event_flow)) if event_flow == flow()
+        ));
+        assert!(events.pop(Duration::ZERO).is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -424,7 +519,7 @@ mod tests {
         let mut stream = ClientStream::new(
             Arc::new(Engine::new()),
             Arc::clone(&events),
-            key(),
+            flow(),
             1000,
             rx,
         );
@@ -444,7 +539,7 @@ mod tests {
             .expect("the first write is queued");
         match event {
             Event::Write(queued_key, data, credit) => {
-                assert_eq!(queued_key, key());
+                assert_eq!(queued_key, flow());
                 assert_eq!(data.len(), chunk.len());
                 credit
                     .expect("write carries credit")
@@ -468,7 +563,7 @@ mod tests {
         let mut stream = ClientStream::new(
             Arc::new(Engine::new()),
             Arc::clone(&events),
-            key(),
+            flow(),
             1000,
             rx,
         );
@@ -485,7 +580,7 @@ mod tests {
     async fn a_full_command_queue_aborts_the_write_and_releases_credit() {
         let events = Arc::new(Events::new(4));
         let mut pushed = 0usize;
-        while events.try_push_command(Event::CloseWrite(key())) {
+        while events.try_push_command(Event::CloseWrite(flow())) {
             pushed += 1;
             assert!(pushed < 100_000, "the command queue must stay bounded");
         }
@@ -494,7 +589,7 @@ mod tests {
         let mut stream = ClientStream::new(
             Arc::new(Engine::new()),
             Arc::clone(&events),
-            key(),
+            flow(),
             1000,
             rx,
         );

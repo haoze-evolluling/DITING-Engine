@@ -284,22 +284,57 @@ pub fn strip_hop_by_hop(headers: &mut http::HeaderMap) {
     }
 }
 
+fn boxed_body(body: Bytes) -> ResponseBody {
+    Full::new(body)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+fn validated_headers(
+    content_type: &str,
+    headers: &[(&str, String)],
+) -> Result<http::HeaderMap, ()> {
+    let mut map = http::HeaderMap::new();
+    let content_type = http::HeaderValue::from_str(content_type).map_err(|_| ())?;
+    map.append(http::header::CONTENT_TYPE, content_type);
+    for (name, value) in headers {
+        let name = http::HeaderName::from_bytes(name.as_bytes()).map_err(|_| ())?;
+        let value = http::HeaderValue::from_str(value).map_err(|_| ())?;
+        map.append(name, value);
+    }
+    Ok(map)
+}
+
+fn invalid_header_response() -> Response<ResponseBody> {
+    let mut response = Response::new(boxed_body(Bytes::from_static(
+        b"DITING relay: invalid response header\n",
+    )));
+    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    response.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("close"),
+    );
+    response
+}
+
 pub fn full_response(
     status: StatusCode,
     content_type: &str,
     headers: &[(&str, String)],
     body: impl Into<Bytes>,
 ) -> Response<ResponseBody> {
-    let boxed = Full::new(body.into())
-        .map_err(|never| match never {})
-        .boxed_unsync();
-    let mut builder = Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, content_type);
-    for (name, value) in headers {
-        builder = builder.header(*name, value);
-    }
-    builder.body(boxed).expect("the response is well formed")
+    let headers = match validated_headers(content_type, headers) {
+        Ok(headers) => headers,
+        Err(()) => return invalid_header_response(),
+    };
+    let mut response = Response::new(boxed_body(body.into()));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
 }
 
 #[cfg(test)]
@@ -367,5 +402,18 @@ mod tests {
             response.headers().get("location").unwrap(),
             "https://example.test/"
         );
+    }
+
+    #[test]
+    fn an_invalid_header_value_answers_500_instead_of_panicking() {
+        let response = full_response(
+            StatusCode::FOUND,
+            "text/plain",
+            &[("Location", "https://a\r\nb/".to_string())],
+            "x",
+        );
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(response.headers().get("connection").unwrap(), "close");
+        assert!(response.headers().get("location").is_none());
     }
 }

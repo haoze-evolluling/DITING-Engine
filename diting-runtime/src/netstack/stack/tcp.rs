@@ -147,6 +147,12 @@ impl Netstack {
         }
     }
 
+    pub fn tcp_requeue_eof(&mut self, key: &TcpKey) {
+        if let Some(flow) = self.tcp.get_mut(key) {
+            flow.eof_reported = false;
+        }
+    }
+
     pub fn expire_idle(&mut self, now: Instant) {
         if self.next_expire.is_some_and(|next| now < next) {
             return;

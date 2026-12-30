@@ -5,9 +5,9 @@ use tokio::sync::mpsc;
 
 use crate::connection_limit::BucketKind;
 use crate::engine::Engine;
-use crate::netstack::{TcpKey, UdpDatagram};
+use crate::netstack::UdpDatagram;
 use crate::tunnel::gate::FlowContext;
-use crate::tunnel::queue::{Event, Events};
+use crate::tunnel::queue::{Event, Events, FlowKey};
 use frames::Frames;
 
 mod frames;
@@ -46,7 +46,7 @@ pub async fn serve_udp(
 pub async fn serve_tcp(
     engine: Arc<Engine>,
     events: Arc<Events>,
-    key: TcpKey,
+    flow: FlowKey,
     mut inbound: mpsc::Receiver<Inbound>,
     context: FlowContext,
 ) {
@@ -73,7 +73,7 @@ pub async fn serve_tcp(
                     context.uid,
                     crate::resolver::now_ns(),
                 ) {
-                    events.push_command(Event::CloseWrite(key));
+                    events.push_command(Event::CloseWrite(flow));
                     return;
                 }
                 let Some(response) = crate::dns::serve_for_app(&engine, query, &context.app).await
@@ -85,7 +85,7 @@ pub async fn serve_tcp(
                 framed.extend_from_slice(&(response.len() as u16).to_be_bytes());
                 framed.extend_from_slice(&response);
                 engine.traffic().record(context.uid, 0, framed.len() as i64);
-                events.push_command(Event::Write(key, framed, None));
+                events.push_command(Event::Write(flow, framed, None));
             }
             if !frames.batch_full() {
                 break;
@@ -93,5 +93,5 @@ pub async fn serve_tcp(
             frames.reset_batch();
         }
     }
-    events.push_command(Event::CloseWrite(key));
+    events.push_command(Event::CloseWrite(flow));
 }

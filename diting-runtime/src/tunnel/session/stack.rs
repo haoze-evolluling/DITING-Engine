@@ -9,7 +9,7 @@ use tokio::task::JoinSet;
 
 use crate::engine::Engine;
 use crate::netstack::{self, Netstack, Stats};
-use crate::tunnel::queue::{Egress, Event, Events};
+use crate::tunnel::queue::{Egress, Event, Events, FlowKey};
 use crate::tunnel::stats::TunnelCounters;
 use crate::tunnel::writeback::WriteBacklog;
 
@@ -41,6 +41,7 @@ pub(super) fn spawn_stack(
             let mut flows: HashMap<TcpKey, Flow> = HashMap::new();
             let mut udp_relays: UdpRelays = HashMap::new();
             let mut udp_generation = 0u64;
+            let mut tcp_generation = 0u64;
             let mut writes = WriteBacklog::with_pool(pool);
             let mut tcp_output = Vec::new();
             let mut flow_tasks: JoinSet<()> = JoinSet::new();
@@ -76,14 +77,20 @@ pub(super) fn spawn_stack(
 
                 while let Some(key) = net.take_opened() {
                     counters.tcp_flows.fetch_add(1, Ordering::Relaxed);
+                    tcp_generation = tcp_generation.wrapping_add(1);
+                    if tcp_generation == 0 {
+                        tcp_generation = 1;
+                    }
                     open_tcp_flow(
                         &engine,
                         &events,
                         &counters,
                         &mut flow_tasks,
                         &mut flows,
+                        &mut writes,
                         &mut net,
                         key,
+                        tcp_generation,
                     );
                 }
                 writes.flush_all(&mut net);
@@ -170,8 +177,9 @@ fn handle_event(
     let now = netstack::now();
     match event {
         Event::Packet(packet) => net.ingress(packet, now),
-        Event::Write(key, data, credit) => {
-            if !flows.contains_key(&key) {
+        Event::Write(flow, data, credit) => {
+            let key = flow.key;
+            if !current_flow(flows, flow) {
                 if let Some(credit) = credit {
                     credit.close();
                 }
@@ -183,12 +191,19 @@ fn handle_event(
                 writes.forget(&key);
             }
         }
-        Event::CloseWrite(key) => writes.close(key, net),
-        Event::Abort(key) => {
-            net.tcp_abort_now(&key);
-            net.tcp_remove(&key);
-            flows.remove(&key);
-            writes.forget(&key);
+        Event::CloseWrite(flow) => {
+            if current_flow(flows, flow) {
+                writes.close(flow.key, net);
+            }
+        }
+        Event::Abort(flow) => {
+            if current_flow(flows, flow) {
+                let key = flow.key;
+                net.tcp_abort_now(&key);
+                net.tcp_remove(&key);
+                flows.remove(&key);
+                writes.forget(&key);
+            }
         }
         Event::AbortAll => abort_all_flows(flows, udp_relays, writes, net),
         Event::Datagram {
@@ -211,6 +226,12 @@ fn handle_event(
     }
 }
 
+fn current_flow(flows: &HashMap<TcpKey, Flow>, flow: FlowKey) -> bool {
+    flows
+        .get(&flow.key)
+        .is_some_and(|current| current.generation == flow.generation)
+}
+
 fn abort_all_flows(
     flows: &mut HashMap<TcpKey, Flow>,
     udp_relays: &mut UdpRelays,
@@ -225,4 +246,84 @@ fn abort_all_flows(
     net.abort_all_tcp();
     writes.clear();
     udp_relays.clear();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tunnel::gate::FlowContext;
+    use crate::tunnel::queue::FlowKey;
+    use tokio::sync::mpsc;
+
+    fn key() -> TcpKey {
+        TcpKey::new(
+            "10.0.0.1:443".parse().expect("local"),
+            "10.0.0.2:40000".parse().expect("remote"),
+        )
+    }
+
+    #[test]
+    fn stale_flow_events_are_ignored_after_a_key_is_reused() {
+        let key = key();
+        let (tx, _rx) = mpsc::channel(1);
+        let mut flows = HashMap::new();
+        flows.insert(
+            key,
+            Flow {
+                tx,
+                context: FlowContext::default(),
+                cancel: None,
+                generation: 2,
+            },
+        );
+        let mut udp_relays = UdpRelays::new();
+        let mut writes = WriteBacklog::default();
+        let mut net = Netstack::new(crate::netstack::Limits::default());
+        let counters = Arc::new(TunnelCounters::default());
+        let stale = FlowKey::new(key, 1);
+        let credit = Arc::new(Semaphore::new(1));
+
+        handle_event(
+            &counters,
+            &mut flows,
+            &mut udp_relays,
+            &mut writes,
+            &mut net,
+            Event::Write(stale, vec![1], Some(Arc::clone(&credit))),
+        );
+        assert!(credit.is_closed(), "a stale write releases its credit");
+        handle_event(
+            &counters,
+            &mut flows,
+            &mut udp_relays,
+            &mut writes,
+            &mut net,
+            Event::CloseWrite(stale),
+        );
+        handle_event(
+            &counters,
+            &mut flows,
+            &mut udp_relays,
+            &mut writes,
+            &mut net,
+            Event::Abort(stale),
+        );
+        assert!(
+            flows.contains_key(&key),
+            "stale events must not remove the current flow"
+        );
+
+        handle_event(
+            &counters,
+            &mut flows,
+            &mut udp_relays,
+            &mut writes,
+            &mut net,
+            Event::Abort(FlowKey::new(key, 2)),
+        );
+        assert!(
+            !flows.contains_key(&key),
+            "the current generation still aborts its flow"
+        );
+    }
 }

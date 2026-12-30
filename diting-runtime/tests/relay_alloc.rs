@@ -16,7 +16,7 @@ use counting_alloc::{measure_async, CountingAllocator};
 use diting_runtime::buffer_pool::BufferPool;
 use diting_runtime::netstack::TcpKey;
 use diting_runtime::tunnel::dnsflow::Inbound;
-use diting_runtime::tunnel::queue::{Event, Events};
+use diting_runtime::tunnel::queue::{Event, Events, FlowKey};
 use diting_runtime::tunnel::relay::{relay_tcp, UPLOAD_WINDOW};
 use diting_runtime::tunnel::stats::TunnelCounters;
 use diting_runtime::Engine;
@@ -84,7 +84,7 @@ async fn steady_relay_forwarding_stays_within_the_allocation_budget() {
                 engine,
                 events,
                 counters,
-                key,
+                FlowKey::new(key, 0),
                 1000,
                 rx,
                 credit,

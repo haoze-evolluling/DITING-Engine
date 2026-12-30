@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::netstack::TcpKey;
 use crate::tunnel::dnsflow::{serve_tcp, Inbound};
 use crate::tunnel::gate::FlowContext;
-use crate::tunnel::queue::{Event, Events};
+use crate::tunnel::queue::{Event, Events, FlowKey};
 
 fn framed(message: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(message.len() + 2);
@@ -316,7 +316,7 @@ async fn tcp_serves_batched_frames_and_keeps_a_truncated_tail_across_awaits() {
     let task = tokio::spawn(serve_tcp(
         Arc::clone(&engine),
         Arc::clone(&events),
-        key,
+        FlowKey::new(key, 0),
         receiver,
         context,
     ));
@@ -380,7 +380,7 @@ async fn a_pipelined_burst_beyond_the_batch_cap_is_still_answered() {
     let task = tokio::spawn(serve_tcp(
         Arc::clone(&engine),
         Arc::clone(&events),
-        key,
+        FlowKey::new(key, 0),
         receiver,
         context,
     ));

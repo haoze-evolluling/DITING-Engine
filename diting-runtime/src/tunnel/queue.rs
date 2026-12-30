@@ -12,12 +12,24 @@ use crate::tunnel::ring::BoundedRing;
 const COMMAND_HIGH_WATER: usize = 16 * 1024;
 const COMMAND_OVERFLOW_LIMIT: usize = 4 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FlowKey {
+    pub key: TcpKey,
+    pub generation: u64,
+}
+
+impl FlowKey {
+    pub fn new(key: TcpKey, generation: u64) -> Self {
+        Self { key, generation }
+    }
+}
+
 #[derive(Debug)]
 pub enum Event {
     Packet(Vec<u8>),
-    Write(TcpKey, Vec<u8>, Option<Arc<Semaphore>>),
-    CloseWrite(TcpKey),
-    Abort(TcpKey),
+    Write(FlowKey, Vec<u8>, Option<Arc<Semaphore>>),
+    CloseWrite(FlowKey),
+    Abort(FlowKey),
     AbortAll,
     Datagram {
         local: IpEndpoint,
@@ -383,9 +395,12 @@ mod tests {
         events.push_packet(vec![3]);
         assert_eq!(events.dropped(), 1);
         assert_eq!(events.len(), 2);
-        let key = TcpKey::new(
-            "10.0.0.1:53".parse().expect("local"),
-            "10.0.0.2:1234".parse().expect("remote"),
+        let key = FlowKey::new(
+            TcpKey::new(
+                "10.0.0.1:53".parse().expect("local"),
+                "10.0.0.2:1234".parse().expect("remote"),
+            ),
+            1,
         );
         events.push_command(Event::Abort(key));
         assert_eq!(events.len(), 3);
@@ -394,9 +409,12 @@ mod tests {
     #[test]
     fn command_overflow_is_bounded_and_rejected_writes_are_aborted() {
         let events = Events::new(2);
-        let key = TcpKey::new(
-            "10.0.0.1:53".parse().expect("local"),
-            "10.0.0.2:1234".parse().expect("remote"),
+        let key = FlowKey::new(
+            TcpKey::new(
+                "10.0.0.1:53".parse().expect("local"),
+                "10.0.0.2:1234".parse().expect("remote"),
+            ),
+            1,
         );
         let total = COMMAND_HIGH_WATER + COMMAND_OVERFLOW_LIMIT;
         for _ in 0..total {

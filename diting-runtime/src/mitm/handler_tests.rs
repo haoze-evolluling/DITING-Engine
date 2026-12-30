@@ -103,7 +103,13 @@ async fn a_split_http_request_waits_for_its_host_header() {
         "10.0.0.2:1234".parse().expect("remote"),
     );
     let (tx, rx) = mpsc::channel(8);
-    let mut stream = ClientStream::new(Arc::clone(&engine), Arc::clone(&events), key, 1000, rx);
+    let mut stream = ClientStream::new(
+        Arc::clone(&engine),
+        Arc::clone(&events),
+        crate::tunnel::queue::FlowKey::new(key, 0),
+        1000,
+        rx,
+    );
     tx.send(Inbound::Data(
         b"GET /ad.js HTTP/1.1\r\nHost: ads.example.com".to_vec(),
     ))

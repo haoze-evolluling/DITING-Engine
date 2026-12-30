@@ -173,13 +173,17 @@ impl LocalMode {
                     .and_then(|value| value.to_str().ok())
                     .unwrap_or_default()
                     .to_string();
-                engine.mitm_state().settings().snapshot().log_http(
-                    package,
-                    &host,
-                    protocol.name(),
-                    "rewritten",
-                    target,
-                );
+                let snapshot = engine.mitm_state().settings().snapshot();
+                if http::HeaderValue::from_str(&location).is_err() {
+                    snapshot.log_http(package, &host, protocol.name(), "rewrite_failed", target);
+                    return full_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "text/plain; charset=utf-8",
+                        &[("Connection", "close".to_string())],
+                        "DITING relay: invalid rewrite target\n",
+                    );
+                }
+                snapshot.log_http(package, &host, protocol.name(), "rewritten", target);
                 full_response(
                     StatusCode::FOUND,
                     "text/plain; charset=utf-8",

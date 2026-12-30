@@ -39,6 +39,13 @@ fn names_are_lowered_and_stripped_of_one_dot() {
 }
 
 #[test]
+fn targets_with_control_characters_are_skipped() {
+    let entry = classify(&targets(&["bad\r\nhost", "good.example"])).expect("entry");
+    assert_eq!(entry.cname, "good.example");
+    assert!(classify(&targets(&["bad\0host"])).is_none());
+}
+
+#[test]
 fn blank_targets_are_skipped() {
     let entry = classify(&targets(&["", "  ", "\t", "1.2.3.4"])).expect("entry");
     assert_eq!(entry.ip4, "1.2.3.4");

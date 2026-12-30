@@ -11,7 +11,7 @@ use crate::engine::{now_ms, Engine};
 use crate::netstack::{self, TcpKey};
 use crate::outbound::{Outbound, Route, Target};
 use crate::tunnel::dnsflow::Inbound;
-use crate::tunnel::queue::{Event, Events};
+use crate::tunnel::queue::{Event, Events, FlowKey};
 use crate::tunnel::stats::TunnelCounters;
 use diting_telemetry_core::LogItem;
 
@@ -219,13 +219,14 @@ pub async fn relay_tcp(
     engine: Arc<Engine>,
     events: Arc<Events>,
     counters: Arc<TunnelCounters>,
-    key: TcpKey,
+    flow: FlowKey,
     uid: i32,
     mut inbound: mpsc::Receiver<Inbound>,
     credit: Arc<Semaphore>,
     upload: Option<Arc<Semaphore>>,
     cancel: watch::Receiver<bool>,
 ) {
+    let key = flow.key;
     let target = netstack::socket_addr(key.local);
     let outbound = engine.outbound();
     let route = outbound.route_for(uid);
@@ -242,7 +243,7 @@ pub async fn relay_tcp(
             saw_eof = eof;
             let hosts = sniff_hosts(&peeked);
             if filtering && policy_blocks(&engine, &key, uid, &hosts) {
-                events.push_command(Event::Abort(key));
+                events.push_command(Event::Abort(flow));
                 return;
             }
             sniffed_host = hosts.into_iter().next();
@@ -263,7 +264,7 @@ pub async fn relay_tcp(
             }
             let hosts = sniff_hosts(&peeked);
             if filtering && policy_blocks(&engine, &key, uid, &hosts) {
-                events.push_command(Event::Abort(key));
+                events.push_command(Event::Abort(flow));
                 return;
             }
             if dialed.is_none() {
@@ -289,7 +290,7 @@ pub async fn relay_tcp(
             engine.log_error(&format!(
                 "[TcpStack] upstream dial {target} failed: {error}"
             ));
-            events.push_command(Event::Abort(key));
+            events.push_command(Event::Abort(flow));
             return;
         }
     };
@@ -328,7 +329,7 @@ pub async fn relay_tcp(
     let mut cancel = cancel;
     loop {
         if down_eof && down_pending.is_none() && !close_sent {
-            events.push_command(Event::CloseWrite(key));
+            events.push_command(Event::CloseWrite(flow));
             close_sent = true;
         }
         let upload_finished = upload_done && up_pending.is_none() && up_shutdown_done;
@@ -429,7 +430,7 @@ pub async fn relay_tcp(
                         permit.forget();
                         let data = down_pending.take().expect("pending downstream buffer");
                         if !events.try_push_command(Event::Write(
-                            key,
+                            flow,
                             data,
                             Some(Arc::clone(&credit)),
                         )) {
@@ -481,7 +482,7 @@ pub async fn relay_tcp(
     }
     release_pending(&pool, &mut up_pending, &mut down_pending, &mut read_buf);
     if failed && !cancelled {
-        events.push_command(Event::Abort(key));
+        events.push_command(Event::Abort(flow));
     }
 }
 
@@ -715,6 +716,7 @@ mod tests {
         tx.send(crate::tunnel::dnsflow::Inbound::Eof)
             .await
             .expect("send eof");
+        let flow = crate::tunnel::queue::FlowKey::new(key, 0);
         let credit = Arc::new(Semaphore::new(1 << 20));
         let upload = Arc::new(Semaphore::new(0));
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -728,7 +730,7 @@ mod tests {
                     engine,
                     events,
                     counters,
-                    key,
+                    flow,
                     1000,
                     rx,
                     credit,
@@ -750,7 +752,7 @@ mod tests {
             match event {
                 crate::tunnel::queue::Event::Write(_, data, _) => writes.extend_from_slice(&data),
                 crate::tunnel::queue::Event::CloseWrite(event_key) => {
-                    assert_eq!(event_key, key);
+                    assert_eq!(event_key, flow);
                     closed_write = true;
                 }
                 crate::tunnel::queue::Event::Abort(_) => panic!("unexpected abort"),
@@ -793,6 +795,7 @@ mod tests {
         tx.send(crate::tunnel::dnsflow::Inbound::Data(b"ping".to_vec()))
             .await
             .expect("send request");
+        let flow = crate::tunnel::queue::FlowKey::new(key, 0);
         let credit = Arc::new(Semaphore::new(1 << 20));
         let upload = Arc::new(Semaphore::new(0));
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -806,7 +809,7 @@ mod tests {
                     engine,
                     events,
                     counters,
-                    key,
+                    flow,
                     1000,
                     rx,
                     credit,

@@ -36,6 +36,9 @@ pub fn classify(targets: &[String]) -> Option<Entry> {
             }
             continue;
         }
+        if target.chars().any(char::is_control) {
+            continue;
+        }
         if entry.cname.is_empty() {
             entry.cname = go_lower_trim_dot(target);
         }

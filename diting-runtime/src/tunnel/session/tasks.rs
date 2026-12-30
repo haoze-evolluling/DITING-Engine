@@ -11,6 +11,7 @@ pub(super) struct Flow {
     pub(super) tx: mpsc::Sender<Inbound>,
     pub(super) context: FlowContext,
     pub(super) cancel: Option<watch::Sender<bool>>,
+    pub(super) generation: u64,
 }
 
 pub(super) fn spawn_flow(

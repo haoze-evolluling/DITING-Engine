@@ -11,7 +11,7 @@ use diting_runtime::mitm::handler::{handle_tcp, handle_tcp_cancellable};
 use diting_runtime::mitm::{now_ms, HttpLogSink};
 use diting_runtime::netstack::TcpKey;
 use diting_runtime::tunnel::gate::FlowContext;
-use diting_runtime::tunnel::queue::{Event, Events};
+use diting_runtime::tunnel::queue::{Event, Events, FlowKey};
 use diting_runtime::tunnel::stats::TunnelCounters;
 use diting_runtime::tunnel::Inbound;
 use diting_runtime::Engine;
@@ -221,21 +221,21 @@ fn pump_events(
             continue;
         };
         match event {
-            Event::Write(key, data, credit) => {
+            Event::Write(flow, data, credit) => {
                 if let Some(credit) = credit {
                     credit.add_permits(data.len());
                 }
                 let sender = routes
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .get(&key)
+                    .get(&flow.key)
                     .cloned();
                 if let Some(sender) = sender {
                     let _ = sender.send(ServerToClient::Data(data));
                 }
             }
-            Event::CloseWrite(key) => route_eof(&routes, &key),
-            Event::Abort(key) => route_eof(&routes, &key),
+            Event::CloseWrite(flow) => route_eof(&routes, &flow.key),
+            Event::Abort(flow) => route_eof(&routes, &flow.key),
             _ => {}
         }
     }
@@ -324,7 +324,7 @@ impl Harness {
                 Arc::clone(&engine),
                 events,
                 Arc::clone(&counters),
-                key,
+                FlowKey::new(key, 0),
                 context,
                 inbound_rx,
                 cancel_rx,
@@ -335,7 +335,7 @@ impl Harness {
                 Arc::clone(&engine),
                 events,
                 Arc::clone(&counters),
-                key,
+                FlowKey::new(key, 0),
                 context,
                 inbound_rx,
             ));
