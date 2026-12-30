@@ -176,7 +176,7 @@ fn extract_keeps_an_address_less_record_as_nil() {
 }
 
 #[test]
-fn extract_preserves_mixed_address_order_authority_and_deduplication() {
+fn extract_preserves_mixed_answer_order_and_skips_authority_and_additional() {
     let mut mapped = [0u8; 16];
     mapped[10..12].copy_from_slice(&[0xff, 0xff]);
     mapped[12..].copy_from_slice(&[1, 2, 3, 4]);
@@ -200,15 +200,13 @@ fn extract_preserves_mixed_address_order_authority_and_deduplication() {
     assert_eq!(extracted.rcode, 0);
     assert!(!extracted.blocked);
     assert!(extracted.chain_targets.is_empty());
-    assert_eq!(extracted.resolved_ips, "1.2.3.4,<nil>,2001:db8::1,5.6.7.8");
-    assert_eq!(
-        extracted.ips,
-        ["1.2.3.4", "<nil>", "2001:db8::1", "5.6.7.8"]
-    );
+    assert_eq!(extracted.resolved_ips, "1.2.3.4,<nil>,2001:db8::1");
+    assert_eq!(extracted.ips, ["1.2.3.4", "<nil>", "2001:db8::1"]);
     assert_eq!(
         extracted.addresses,
         records
             .iter()
+            .take(5)
             .map(|&(rrtype, ttl, address)| {
                 AddressRecord {
                     rrtype: rrtype as u8,
@@ -217,6 +215,36 @@ fn extract_preserves_mixed_address_order_authority_and_deduplication() {
                 }
             })
             .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn extract_ignores_addresses_and_aliases_in_the_authority_section() {
+    let mut wire = header(0x1234, 0x8180, 1, 1, 3, 1);
+    wire.extend_from_slice(&question("example.com.", TYPE_A));
+    wire.extend_from_slice(&record("example.com.", TYPE_A, 60, &[1, 2, 3, 4]));
+    wire.extend_from_slice(&record("example.com.", TYPE_A, 30, &[0, 0, 0, 0]));
+    wire.extend_from_slice(&record("example.com.", TYPE_AAAA, 30, &[0u8; 16]));
+    wire.extend_from_slice(&record(
+        "example.com.",
+        TYPE_CNAME,
+        30,
+        &name_wire("blocked.example."),
+    ));
+    wire.extend_from_slice(&record("example.com.", TYPE_A, 30, &[5, 6, 7, 8]));
+
+    let extracted = extract(&wire).expect("valid response");
+    assert_eq!(extracted.resolved_ips, "1.2.3.4");
+    assert_eq!(extracted.ips, ["1.2.3.4"]);
+    assert!(!extracted.blocked);
+    assert!(extracted.chain_targets.is_empty());
+    assert_eq!(
+        extracted.addresses,
+        vec![AddressRecord {
+            rrtype: TYPE_A_BYTE,
+            ttl: 60,
+            address: vec![1, 2, 3, 4],
+        }]
     );
 }
 

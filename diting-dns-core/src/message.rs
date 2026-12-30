@@ -188,7 +188,8 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
         }
     }
 
-    let answer_end = header.answer_count as usize + header.authority_count as usize;
+    let answer_count = header.answer_count as usize;
+    let answer_end = answer_count + header.authority_count as usize;
     let total = answer_end + header.additional_count as usize;
     let mut ext_rcode: Option<u16> = None;
 
@@ -201,8 +202,8 @@ pub fn extract(response: &[u8]) -> Option<Extracted> {
             return None;
         }
 
-        if index >= answer_end {
-            if record.rrtype == TYPE_OPT && ext_rcode.is_none() {
+        if index >= answer_count {
+            if index >= answer_end && record.rrtype == TYPE_OPT && ext_rcode.is_none() {
                 ext_rcode = Some((record.ttl >> 24) as u16);
             }
             offset = end;

@@ -381,38 +381,47 @@ fn ech_config_public_name(config: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests;
 
+const MAX_REACHABLE: usize = 1024;
+
 fn reachable_set(qnames: &[String], targets: &[AliasTarget]) -> HashSet<String> {
-    let mut reachable: HashSet<String> = qnames.iter().cloned().collect();
-    loop {
-        let mut progressed = false;
-        for target in targets {
-            if reachable.contains(&target.name) {
-                continue;
-            }
-            if reachable.contains(&target.owner) {
-                progressed |= reachable.insert(target.name.clone());
-                continue;
-            }
-            if target.dname && !target.owner.is_empty() {
-                let suffix = format!(".{}", target.owner);
-                let Some(name) = reachable
-                    .iter()
-                    .find(|name| name.len() > target.owner.len() && name.ends_with(&suffix))
-                    .cloned()
-                else {
-                    continue;
-                };
-                let rewritten = format!(
-                    "{}{}",
-                    &name[..name.len() - target.owner.len()],
-                    target.name
-                );
-                progressed |= reachable.insert(rewritten);
-                progressed |= reachable.insert(target.name.clone());
-            }
+    let mut reachable: HashSet<String> = HashSet::new();
+    let mut pending: Vec<String> = Vec::new();
+    for qname in qnames {
+        if reachable.len() >= MAX_REACHABLE {
+            break;
         }
-        if !progressed {
-            return reachable;
+        if reachable.insert(qname.clone()) {
+            pending.push(qname.clone());
         }
     }
+    while let Some(name) = pending.pop() {
+        for target in targets {
+            if target.owner == name && reachable.len() < MAX_REACHABLE {
+                if reachable.insert(target.name.clone()) {
+                    pending.push(target.name.clone());
+                }
+            }
+            if !target.dname || target.owner.is_empty() {
+                continue;
+            }
+            let owner_len = target.owner.len();
+            if name.len() <= owner_len
+                || name.as_bytes()[name.len() - owner_len - 1] != b'.'
+                || !name.ends_with(&target.owner)
+            {
+                continue;
+            }
+            if reachable.len() >= MAX_REACHABLE {
+                continue;
+            }
+            let rewritten = format!("{}{}", &name[..name.len() - owner_len], target.name);
+            if reachable.insert(rewritten.clone()) {
+                pending.push(rewritten);
+            }
+            if reachable.len() < MAX_REACHABLE && reachable.insert(target.name.clone()) {
+                pending.push(target.name.clone());
+            }
+        }
+    }
+    reachable
 }

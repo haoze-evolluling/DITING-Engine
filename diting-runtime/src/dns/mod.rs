@@ -57,9 +57,11 @@ pub struct ClientMeta {
 }
 
 pub fn remember_answers(engine: &Engine, query: &[u8], response: &[u8]) {
-    let Some(info) = query_infos(query).into_iter().next() else {
+    let infos = query_infos(query);
+    if infos.len() != 1 {
         return;
-    };
+    }
+    let info = &infos[0];
     if info.name.is_empty() {
         return;
     }
@@ -107,7 +109,8 @@ pub async fn serve_for_client(
     // QDCOUNT=2 query could otherwise hide a blocked name behind a
     // clean first question and still reach the resolver. The
     // single-question paths below (local asset, rewrite, DDR) only
-    // apply to the first question, so they are skipped here.
+    // apply to the first question, so multi-question queries go
+    // straight to forwarding after the per-question checks.
     if infos.len() > 1 {
         for info in &infos {
             if info.name.is_empty() {
@@ -119,6 +122,7 @@ pub async fn serve_for_client(
                 return Some(reply);
             }
         }
+        return forward::forward(engine, query, &domain, qtype, started, app_name, client).await;
     }
 
     if domain == LOCAL_ASSET_HOST {
@@ -618,6 +622,110 @@ mod tests {
             u16::from_be_bytes([response[4], response[5]]),
             2,
             "the reply echoes both questions"
+        );
+    }
+
+    #[test]
+    fn multi_question_queries_skip_local_asset_ddr_and_rewrite_paths() {
+        let engine = Arc::new(Engine::new());
+        engine.set_rewrite_rules(r#"{"rewritten.test":"1.2.3.4"}"#);
+
+        for first in ["local.pwhs.app", "_dns.resolver.arpa", "rewritten.test"] {
+            let query = two_question_query(first, "other.test");
+            let response = engine
+                .runtime()
+                .block_on(serve_for_app(&engine, &query, "test"))
+                .expect("a forwarded multi-question query still gets a reply");
+            assert_eq!(
+                response[3] & 0x0f,
+                2,
+                "{first}: must not take a single-question local path"
+            );
+            assert_eq!(
+                u16::from_be_bytes([response[6], response[7]]),
+                0,
+                "{first}: no local answer is synthesized"
+            );
+        }
+
+        let single = crate::resolver::build_query("local.pwhs.app", TYPE_A).expect("valid name");
+        let response = engine
+            .runtime()
+            .block_on(serve_for_app(&engine, &single, "test"))
+            .expect("a single-question local asset still answers");
+        assert_eq!(response[3] & 0x0f, 0, "NOERROR");
+        assert_eq!(
+            u16::from_be_bytes([response[6], response[7]]),
+            1,
+            "the local asset answer is kept"
+        );
+    }
+
+    fn two_question_response(first: &str, second: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(0x1234u16.to_be_bytes());
+        out.extend(0x8180u16.to_be_bytes());
+        out.extend(2u16.to_be_bytes());
+        out.extend(2u16.to_be_bytes());
+        out.extend([0u8; 4]);
+        for name in [first, second] {
+            for label in name.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out.extend_from_slice(&TYPE_A.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+        }
+        for (name, ip) in [(first, [1, 1, 1, 1]), (second, [2, 2, 2, 2])] {
+            for label in name.split('.') {
+                out.push(label.len() as u8);
+                out.extend_from_slice(label.as_bytes());
+            }
+            out.push(0);
+            out.extend_from_slice(&TYPE_A.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes());
+            out.extend_from_slice(&60u32.to_be_bytes());
+            out.extend_from_slice(&4u16.to_be_bytes());
+            out.extend_from_slice(&ip);
+        }
+        out
+    }
+
+    #[test]
+    fn multi_question_responses_are_not_remembered_in_the_domain_map() {
+        let engine = Engine::new();
+        let query = two_question_query("first.test", "second.test");
+        let response = two_question_response("first.test", "second.test");
+        remember_answers(&engine, &query, &response);
+        assert!(
+            engine.domains().is_empty(),
+            "a multi-question response must not attribute addresses to the first QNAME"
+        );
+
+        let single_query = crate::resolver::build_query("single.test", TYPE_A).expect("valid name");
+        let single_response = {
+            use diting_dns_wire::build::{MessageBuilder, RData, ResourceRecord};
+            use diting_dns_wire::CLASS_IN;
+            MessageBuilder::reply_to(&single_query)
+                .expect("reply")
+                .push_answer(ResourceRecord::new(
+                    "single.test",
+                    TYPE_A,
+                    CLASS_IN,
+                    60,
+                    RData::A(std::net::Ipv4Addr::new(3, 3, 3, 3)),
+                ))
+                .finish()
+                .expect("response")
+        };
+        remember_answers(&engine, &single_query, &single_response);
+        assert_eq!(
+            engine
+                .domains()
+                .lookup("3.3.3.3".parse().expect("ip"))
+                .as_deref(),
+            Some("single.test")
         );
     }
 

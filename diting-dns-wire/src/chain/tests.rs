@@ -152,6 +152,38 @@ fn dname_rewrites_the_queried_suffix() {
 }
 
 #[test]
+fn dname_rewrites_every_reachable_name_with_the_suffix() {
+    let targets = vec![AliasTarget {
+        owner: "b.example".to_string(),
+        name: "c.net".to_string(),
+        kind: ChainKind::Cname,
+        dname: true,
+    }];
+    let reachable = reachable_set(
+        &["a.b.example".to_string(), "d.b.example".to_string()],
+        &targets,
+    );
+    assert!(reachable.contains("a.c.net"));
+    assert!(reachable.contains("d.c.net"));
+    assert!(reachable.contains("c.net"));
+    assert!(!reachable.contains("other.c.net"));
+}
+
+#[test]
+fn self_referential_dname_rewrites_are_bounded() {
+    let targets = vec![AliasTarget {
+        owner: "b.example".to_string(),
+        name: "x.b.example".to_string(),
+        kind: ChainKind::Cname,
+        dname: true,
+    }];
+    let reachable = reachable_set(&["a.b.example".to_string()], &targets);
+    assert!(reachable.len() <= MAX_REACHABLE);
+    assert!(reachable.contains("a.b.example"));
+    assert!(reachable.contains("x.b.example"));
+}
+
+#[test]
 fn svcb_targetnames_and_hints_follow_reachability() {
     let hints = SvcParam::ipv4hint(&["192.0.2.44".parse().expect("address")]);
     let wire = reply(
