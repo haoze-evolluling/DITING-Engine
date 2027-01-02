@@ -20,7 +20,7 @@
 
 ## 薄 Rust 包装
 
-- 新增工作区 crate `diting-cpp-sys`：`build.rs` 调用 CMake 构建 `diting_engine_cpp`（Windows MSVC 自动选择已安装的 Visual Studio 生成器；Android 交叉编译使用 `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT` 下的 NDK 工具链；也可通过 `DITING_CPP_LIB_DIR` 指向预构建库目录），产物位于 `target/cpp-static-<target>-<profile>/`，不进入 Git。
+- 新增工作区 crate `diting-cpp-sys`：`build.rs` 调用 CMake 构建 `diting_engine_cpp`（Windows MSVC 自动选择已安装的 Visual Studio 生成器；Android 交叉编译使用 `ANDROID_NDK_HOME`/`ANDROID_NDK_ROOT` 下的 NDK 工具链；也可通过 `DITING_CPP_LIB_DIR` 指向预构建库目录；Android 由宿主构建脚本自行链接 C++ 静态库时设置 `DITING_CPP_SKIP_LINK` 跳过链接参数输出，避免 Rust 静态库重复打包 C++ 目标文件），产物位于 `target/cpp-static-<target>-<profile>/`，不进入 Git。
 - 每个内核提供一个统一的泛型 C ABI 入口 `diting_cpp_<kernel>_call(opcode, input, input_len, out, out_len)`：输入/输出为小端二进制编解码（`common/wrap_codec.hpp` 与 `diting-cpp-sys/src/codec.rs` 对齐），有状态对象（`RuleIndex`、`NameWriter`、`MessageBuilder`）以不透明句柄跨边界传递，缓冲区由 C++ 分配、`diting_cpp_free_bytes` 释放。
 - `diting-name-core`、`diting-request-core`、`diting-sniffer-core`、`diting-dns-wire` 的 Rust 公开类型、函数签名与模块路径保持不变；`diting-request-core` 与 `diting-sniffer-core` 仍由 Rust 定义并导出原 C ABI 符号（`diting_request_*`、`diting_sniffer_*`），内部转发到 C++；`diting-name-core` 的 `dns_label_class` 为保持 `const fn` 公开 API 保留在 Rust。
 - 解析、匹配、索引、编码、压缩等核心逻辑全部位于 C++；Rust 侧仅保留类型定义、数据构造器、简单字段访问器与编解码适配。

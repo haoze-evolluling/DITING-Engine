@@ -44,10 +44,15 @@ fn main() {
     let cpp_dir = root.join("cpp");
     println!("cargo:rerun-if-changed={}", cpp_dir.display());
     println!("cargo:rerun-if-env-changed=DITING_CPP_LIB_DIR");
+    println!("cargo:rerun-if-env-changed=DITING_CPP_SKIP_LINK");
     println!("cargo:rerun-if-env-changed=CMAKE");
     println!("cargo:rerun-if-env-changed=CMAKE_GENERATOR");
     println!("cargo:rerun-if-env-changed=ANDROID_NDK_HOME");
     println!("cargo:rerun-if-env-changed=ANDROID_NDK_ROOT");
+
+    if env::var("DITING_CPP_SKIP_LINK").is_ok_and(|value| !value.trim().is_empty()) {
+        return;
+    }
 
     let target = env::var("TARGET").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
