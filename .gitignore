@@ -1,2 +1,6 @@
 target/
 LearningObjects/
+cpp/build-host/
+
+__pycache__/
+*.pyc
