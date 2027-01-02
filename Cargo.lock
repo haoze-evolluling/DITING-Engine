@@ -326,6 +326,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "diting-cpp-sys"
+version = "2026.12.0"
+
+[[package]]
 name = "diting-dns-cache-core"
 version = "2026.12.0"
 dependencies = [
@@ -349,7 +353,7 @@ dependencies = [
 name = "diting-dns-wire"
 version = "2026.12.0"
 dependencies = [
- "diting-name-core",
+ "diting-cpp-sys",
 ]
 
 [[package]]
@@ -436,6 +440,9 @@ dependencies = [
 [[package]]
 name = "diting-name-core"
 version = "2026.12.0"
+dependencies = [
+ "diting-cpp-sys",
+]
 
 [[package]]
 name = "diting-payload-core"
@@ -473,9 +480,8 @@ dependencies = [
 name = "diting-request-core"
 version = "2026.12.0"
 dependencies = [
+ "diting-cpp-sys",
  "diting-ffi-core",
- "diting-go-compat",
- "diting-payload-core",
 ]
 
 [[package]]
@@ -568,6 +574,7 @@ dependencies = [
 name = "diting-sniffer-core"
 version = "2026.12.0"
 dependencies = [
+ "diting-cpp-sys",
  "diting-ffi-core",
  "diting-name-core",
 ]

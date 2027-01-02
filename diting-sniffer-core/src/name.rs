@@ -1,22 +1,10 @@
-//! Hostname candidates and normalisation shared by the TLS and HTTP
-//! parsers. Ported from nora-adblock 1.7.0 (GPL-3.0)
-//! `rust/packet/src/name.rs`; ALPN handling stays in `tls`.
-//!
-//! A ClientHello (or request) may carry several names: duplicate
-//! `server_name` extensions and multiple `host_name` entries are
-//! illegal TLS, but stacks disagree on first-versus-last, so callers
-//! judge every candidate and block when any one is blocked. Names are
-//! normalized to lowercase ASCII here; non-ASCII labels become
-//! punycode so IDN forms still match the rule lists.
+//! Hostname candidates and normalization glue shared by the TLS and
+//! HTTP wrappers. The normalization itself lives in `diting-name-core`.
 
-pub(crate) use diting_name_core::{
-    clean_server_name as clean_sni_name, clean_validated_name as clean_validated,
-};
+use crate::bridge;
 
 /// Distinct hostname candidates extracted from one packet: the first
-/// name plus additional distinct ones (at most 8 total). The cap stops
-/// a hello stuffed with `server_name` entries from amplifying a list
-/// scan.
+/// name plus additional distinct ones (at most 8 total).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Candidates {
     pub(crate) first: String,
@@ -32,13 +20,10 @@ impl Candidates {
         self.first.is_empty()
     }
 
-    /// The first candidate, or an empty string when there is none.
     pub fn first(&self) -> &str {
         &self.first
     }
 
-    /// All candidates, first one first. An empty `first` is skipped so
-    /// `add_all` can fold a candidate set into an empty one.
     pub fn iter(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.first.as_str())
             .filter(|name| !name.is_empty())
@@ -69,98 +54,14 @@ impl Candidates {
     }
 }
 
-/// Normalizes a Host/authority value: trims space, strips a leading
-/// `*.`, userinfo, `:port` (not inside `[v6]`), brackets and trailing
-/// dots, lowercases, then validates. Shared by the Host header and the
-/// request-target candidates so both judge identically.
+#[allow(dead_code)]
 pub(crate) fn clean_http_host(value0: &[u8]) -> Option<String> {
-    let mut value = trim_space(value0);
-    if value.len() >= 2 && value[0] == b'*' && value[1] == b'.' {
-        value = &value[2..];
-    }
-    // A userinfo-shaped Host ("x@ads.example.com") is invalid, but
-    // stacks that split on '@' route by the part after it.
-    if let Some(at) = value.iter().rposition(|&c| c == b'@') {
-        value = &value[at + 1..];
-    }
-    if let Some(index) = value.iter().rposition(|&c| c == b':') {
-        if index > 0 && !value.contains(&b']') {
-            value = &value[..index];
-        }
-    }
-    while value.first() == Some(&b'[') || value.first() == Some(&b']') {
-        value = &value[1..];
-    }
-    while value.last() == Some(&b'[') || value.last() == Some(&b']') {
-        value = &value[..value.len() - 1];
-    }
-    while value.last() == Some(&b'.') {
-        value = &value[..value.len() - 1];
-    }
-    clean_validated(value)
+    bridge::clean_http_host(value0)
 }
 
-/// Go `bytes.TrimSpace`: ASCII whitespace plus the UTF-8 encodings of
-/// U+0085 (NEL) and U+00A0 (NBSP) at the edges.
-pub(crate) fn trim_space(mut value: &[u8]) -> &[u8] {
-    loop {
-        match value.first() {
-            Some(b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') => value = &value[1..],
-            Some(0xc2) if value.len() >= 2 && (value[1] == 0x85 || value[1] == 0xa0) => {
-                value = &value[2..]
-            }
-            _ => break,
-        }
-    }
-    loop {
-        match value.last() {
-            Some(b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r') => {
-                value = &value[..value.len() - 1]
-            }
-            Some(0x85 | 0xa0) if value.len() >= 2 && value[value.len() - 2] == 0xc2 => {
-                value = &value[..value.len() - 2]
-            }
-            _ => break,
-        }
-    }
-    value
-}
-
-/// UTF-8 case folding compatible with Go `EqualFold` for the name
-/// headers this parser compares: ASCII uppercase folds to lowercase
-/// and U+017F (long s) folds to `s`, so `Hoſt` is still a Host header.
-fn fold_char(c: char) -> char {
-    match c {
-        'A'..='Z' => c.to_ascii_lowercase(),
-        '\u{017F}' => 's',
-        other => other,
-    }
-}
-
-/// Case-insensitive equality, `text` expected lowercase. Go
-/// `equalFoldBytes`; the ASCII path avoids decoding for the common
-/// case.
-pub(crate) fn equal_fold_bytes(bytes: &[u8], text: &str) -> bool {
-    if bytes.len() == text.len()
-        && bytes
-            .iter()
-            .zip(text.bytes())
-            .all(|(&left, right)| left.eq_ignore_ascii_case(&right))
-    {
-        return true;
-    }
-    let Ok(folded) = std::str::from_utf8(bytes) else {
-        return false;
-    };
-    let mut left = folded.chars();
-    let mut right = text.chars();
-    loop {
-        match (left.next(), right.next()) {
-            (None, None) => return true,
-            (Some(a), Some(b)) if fold_char(a) == b => {}
-            _ => return false,
-        }
-    }
+#[allow(dead_code)]
+pub(crate) fn trim_space(value: &[u8]) -> &[u8] {
+    bridge::trim_space(value)
 }
 
 #[cfg(test)]

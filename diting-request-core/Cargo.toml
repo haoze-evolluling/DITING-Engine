@@ -9,6 +9,5 @@ publish = false
 crate-type = ["cdylib", "staticlib", "lib"]
 
 [dependencies]
-diting-payload-core = { path = "../diting-payload-core" }
+diting-cpp-sys = { path = "../diting-cpp-sys" }
 diting-ffi-core = { path = "../diting-ffi-core" }
-diting-go-compat = { path = "../diting-go-compat" }

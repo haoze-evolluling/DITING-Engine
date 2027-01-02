@@ -1,13 +1,7 @@
 use std::net::IpAddr;
 
-use crate::bits::{read_record_header, read_u16, RECORD_HEADER_LEN};
-use crate::build::types::{
-    OPTION_COOKIE, OPTION_ECS, OPTION_EDE, OPTION_NSID, OPTION_PADDING, TYPE_OPT,
-};
-use crate::message::parse_header;
-use crate::name::skip_name;
-
-const FLAG_TC: u16 = 0x0200;
+use crate::bridge;
+use crate::build::types::{OPTION_COOKIE, OPTION_ECS, OPTION_EDE, OPTION_NSID, OPTION_PADDING};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EcsOption {
@@ -28,22 +22,13 @@ impl EcsOption {
     }
 
     pub fn from_ip(address: IpAddr, source_prefix: u8, scope_prefix: u8) -> Self {
-        match address {
-            IpAddr::V4(address) => {
-                let source = source_prefix.min(32);
-                let scope = scope_prefix.min(32);
-                let octets = address.octets();
-                let keep = usize::from(source).div_ceil(8);
-                Self::new(1, source, scope, octets[..keep].to_vec())
-            }
-            IpAddr::V6(address) => {
-                let source = source_prefix.min(128);
-                let scope = scope_prefix.min(128);
-                let octets = address.octets();
-                let keep = usize::from(source).div_ceil(8);
-                Self::new(2, source, scope, octets[..keep].to_vec())
-            }
-        }
+        let (family, octets) = match address {
+            IpAddr::V4(address) => (1u8, address.octets().to_vec()),
+            IpAddr::V6(address) => (2u8, address.octets().to_vec()),
+        };
+        bridge::ecs_from_ip(family, &octets, source_prefix, scope_prefix).unwrap_or_else(|| {
+            Self::new(u16::from(family), source_prefix, scope_prefix, Vec::new())
+        })
     }
 }
 
@@ -89,37 +74,11 @@ impl EdnsOption {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) -> bool {
-        let data = self.data();
-        if data.len() > u16::MAX as usize {
-            return false;
+        let (ok, suffix) = bridge::edns_option_encode(self, out.len());
+        if ok {
+            out.extend_from_slice(&suffix);
         }
-        out.extend_from_slice(&self.code().to_be_bytes());
-        out.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        out.extend_from_slice(&data);
-        true
-    }
-
-    fn data(&self) -> Vec<u8> {
-        match self {
-            EdnsOption::Ecs(ecs) => {
-                let mut data = Vec::with_capacity(4 + ecs.address.len());
-                data.extend_from_slice(&ecs.family.to_be_bytes());
-                data.push(ecs.source_prefix);
-                data.push(ecs.scope_prefix);
-                data.extend_from_slice(&ecs.address);
-                data
-            }
-            EdnsOption::Ede(ede) => {
-                let mut data = Vec::with_capacity(2 + ede.text.len());
-                data.extend_from_slice(&ede.code.to_be_bytes());
-                data.extend_from_slice(ede.text.as_bytes());
-                data
-            }
-            EdnsOption::Padding(data)
-            | EdnsOption::Nsid(data)
-            | EdnsOption::Cookie(data)
-            | EdnsOption::Unknown { data, .. } => data.clone(),
-        }
+        ok
     }
 }
 
@@ -189,27 +148,11 @@ impl OptBuilder {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) -> bool {
-        let mut rdata = Vec::new();
-        for option in &self.options {
-            if !option.encode(&mut rdata) {
-                return false;
-            }
+        let (ok, suffix) = bridge::opt_encode(self, out.len());
+        if ok {
+            out.extend_from_slice(&suffix);
         }
-        if rdata.len() > u16::MAX as usize {
-            return false;
-        }
-
-        out.push(0);
-        out.extend_from_slice(&TYPE_OPT.to_be_bytes());
-        out.extend_from_slice(&self.udp_size.to_be_bytes());
-        let ttl = (u32::from(self.ext_rcode) << 24)
-            | (u32::from(self.version) << 16)
-            | (u32::from(self.do_bit) << 15)
-            | u32::from(self.z & 0x7fff);
-        out.extend_from_slice(&ttl.to_be_bytes());
-        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-        out.extend_from_slice(&rdata);
-        true
+        ok
     }
 }
 
@@ -224,222 +167,17 @@ pub struct OptInfo {
 }
 
 pub fn parse_opt(wire: &[u8]) -> Option<OptInfo> {
-    let walked = walk(wire)?;
-    let opt = walked.opt?;
-    let options = decode_options(&wire[opt.rdata_start..opt.rdata_end])?;
-    Some(OptInfo {
-        udp_size: opt.udp_size,
-        ext_rcode: (opt.ttl >> 24) as u8,
-        version: (opt.ttl >> 16) as u8,
-        do_bit: opt.ttl & 0x8000 != 0,
-        z: (opt.ttl & 0x7fff) as u16,
-        options,
-    })
+    bridge::parse_opt(wire)
 }
 
 pub fn pad_to_block(message: &mut Vec<u8>, block: usize) -> bool {
-    if block == 0 {
-        return false;
-    }
-    let walked = match walk(message) {
-        Some(walked) => walked,
-        None => return false,
-    };
-    let opt = match walked.opt {
-        Some(opt) => opt,
-        None => return false,
-    };
-
-    let mut rebuilt = Vec::new();
-    let mut data = &message[opt.rdata_start..opt.rdata_end];
-    while !data.is_empty() {
-        if data.len() < 4 {
-            return false;
-        }
-        let code = match read_u16(data, 0) {
-            Some(code) => code,
-            None => return false,
-        };
-        let length = match read_u16(data, 2) {
-            Some(length) => usize::from(length),
-            None => return false,
-        };
-        if data.len() < 4 + length {
-            return false;
-        }
-        if code != OPTION_PADDING {
-            rebuilt.extend_from_slice(&data[..4 + length]);
-        }
-        data = &data[4 + length..];
-    }
-
-    let suffix_len = message.len() - opt.rdata_end;
-    let base = opt.rdata_start + rebuilt.len() + suffix_len;
-    let pad_len = (block - (base + 4) % block) % block;
-    if pad_len > u16::MAX as usize {
-        return false;
-    }
-    let new_rdlen = rebuilt.len() + 4 + pad_len;
-    if new_rdlen > u16::MAX as usize {
-        return false;
-    }
-
-    let mut out = Vec::with_capacity(base + 4 + pad_len);
-    out.extend_from_slice(&message[..opt.rdata_start]);
-    out.extend_from_slice(&rebuilt);
-    out.extend_from_slice(&OPTION_PADDING.to_be_bytes());
-    out.extend_from_slice(&(pad_len as u16).to_be_bytes());
-    out.resize(out.len() + pad_len, 0);
-    out.extend_from_slice(&message[opt.rdata_end..]);
-    out[opt.rdlen_offset..opt.rdlen_offset + 2].copy_from_slice(&(new_rdlen as u16).to_be_bytes());
-
-    debug_assert_eq!(out.len() % block, 0);
-    *message = out;
-    true
+    let (changed, updated) = bridge::pad_to_block(message, block);
+    *message = updated;
+    changed
 }
 
 pub fn truncate_udp(message: &mut Vec<u8>, max: usize) -> bool {
-    if message.len() <= max {
-        return false;
-    }
-    let walked = match walk(message) {
-        Some(walked) => walked,
-        None => return false,
-    };
-
-    let opt_bytes = walked
-        .opt
-        .map(|opt| &message[opt.record_start..opt.record_end]);
-    let keep_opt = opt_bytes.is_some_and(|opt| walked.question_end + opt.len() <= max);
-
-    let mut out = Vec::with_capacity(max.min(message.len()));
-    out.extend_from_slice(&message[..walked.question_end]);
-    if let Some(opt) = opt_bytes {
-        if keep_opt {
-            out.extend_from_slice(opt);
-        }
-    }
-    if out.len() > max {
-        return false;
-    }
-
-    let flags = read_u16(message, 2).unwrap_or(0) | FLAG_TC;
-    out[2..4].copy_from_slice(&flags.to_be_bytes());
-    out[4..6].copy_from_slice(&walked.question_count.to_be_bytes());
-    out[6..8].copy_from_slice(&0u16.to_be_bytes());
-    out[8..10].copy_from_slice(&0u16.to_be_bytes());
-    out[10..12].copy_from_slice(&u16::from(keep_opt).to_be_bytes());
-    *message = out;
-    true
-}
-
-#[derive(Debug, Clone, Copy)]
-struct OptSpan {
-    udp_size: u16,
-    ttl: u32,
-    rdlen_offset: usize,
-    rdata_start: usize,
-    rdata_end: usize,
-    record_start: usize,
-    record_end: usize,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Walk {
-    question_count: u16,
-    question_end: usize,
-    opt: Option<OptSpan>,
-}
-
-fn walk(wire: &[u8]) -> Option<Walk> {
-    let header = parse_header(wire)?;
-    let mut offset = 12usize;
-    for _ in 0..header.question_count {
-        let next = skip_name(wire, offset, wire.len())?;
-        offset = next.checked_add(4)?;
-        if offset > wire.len() {
-            return None;
-        }
-    }
-    let question_end = offset;
-
-    let additional_start = usize::from(header.answer_count) + usize::from(header.authority_count);
-    let total = additional_start + usize::from(header.additional_count);
-    let mut opt = None;
-
-    for index in 0..total {
-        let record_start = offset;
-        let name_end = skip_name(wire, offset, wire.len())?;
-        let header = read_record_header(wire, name_end)?;
-        let rdata_start = name_end.checked_add(RECORD_HEADER_LEN)?;
-        let rdata_end = rdata_start.checked_add(header.rd_length)?;
-        if rdata_end > wire.len() {
-            return None;
-        }
-        if index >= additional_start && header.rrtype == TYPE_OPT && opt.is_none() {
-            opt = Some(OptSpan {
-                udp_size: header.class,
-                ttl: header.ttl,
-                rdlen_offset: name_end + 8,
-                rdata_start,
-                rdata_end,
-                record_start,
-                record_end: rdata_end,
-            });
-        }
-        offset = rdata_end;
-    }
-
-    Some(Walk {
-        question_count: header.question_count,
-        question_end,
-        opt,
-    })
-}
-
-pub(crate) fn decode_options(data: &[u8]) -> Option<Vec<EdnsOption>> {
-    let mut options = Vec::new();
-    let mut data = data;
-    while !data.is_empty() {
-        let code = read_u16(data, 0)?;
-        let length = usize::from(read_u16(data, 2)?);
-        if data.len() < 4 + length {
-            return None;
-        }
-        options.push(decode_option(code, &data[4..4 + length])?);
-        data = &data[4 + length..];
-    }
-    Some(options)
-}
-
-fn decode_option(code: u16, data: &[u8]) -> Option<EdnsOption> {
-    Some(match code {
-        OPTION_ECS => {
-            if data.len() < 4 {
-                return None;
-            }
-            EdnsOption::Ecs(EcsOption::new(
-                read_u16(data, 0)?,
-                data[2],
-                data[3],
-                data[4..].to_vec(),
-            ))
-        }
-        OPTION_EDE => {
-            if data.len() < 2 {
-                return None;
-            }
-            EdnsOption::Ede(EdeOption::new(
-                read_u16(data, 0)?,
-                String::from_utf8_lossy(&data[2..]).into_owned(),
-            ))
-        }
-        OPTION_PADDING => EdnsOption::Padding(data.to_vec()),
-        OPTION_NSID => EdnsOption::Nsid(data.to_vec()),
-        OPTION_COOKIE => EdnsOption::Cookie(data.to_vec()),
-        _ => EdnsOption::Unknown {
-            code,
-            data: data.to_vec(),
-        },
-    })
+    let (changed, updated) = bridge::truncate_udp(message, max);
+    *message = updated;
+    changed
 }

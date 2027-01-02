@@ -1,0 +1,11 @@
+[package]
+name = "diting-cpp-sys"
+version.workspace = true
+edition = "2021"
+description = "Raw C ABI bridge to the DITING-Engine C++ static library"
+publish = false
+
+[lib]
+crate-type = ["lib"]
+
+[build-dependencies]

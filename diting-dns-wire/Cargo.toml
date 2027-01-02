@@ -8,4 +8,4 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
-diting-name-core = { path = "../diting-name-core" }
+diting-cpp-sys = { path = "../diting-cpp-sys" }

@@ -5,6 +5,7 @@ members = [
     "diting-cert-core",
     "diting-config-core",
     "diting-connlog-core",
+    "diting-cpp-sys",
     "diting-cosmetic-core",
     "diting-dns-cache-core",
     "diting-dns-core",

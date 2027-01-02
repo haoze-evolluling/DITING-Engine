@@ -1,6 +1,4 @@
-use diting_go_compat::netaddr::{join_host_port_text, split_host_port};
-use diting_go_compat::text::{go_lower, go_trim_space, normalize_domain};
-
+use crate::bridge;
 use crate::rules::Rule;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,62 +10,7 @@ pub struct Decision {
 }
 
 pub fn decide(rules: &[Rule], scheme: &str, host: &str, path: &str) -> Decision {
-    let lowered = go_lower(go_trim_space(host)).into_owned();
-    let (folded, domain_host) = match split_host_port(&lowered) {
-        Ok((parsed_host, port)) => {
-            let normalized = normalize_domain(parsed_host).into_owned();
-            let folded =
-                if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
-                    normalized.clone()
-                } else {
-                    join_host_port_text(&normalized, port)
-                };
-            (folded, normalized)
-        }
-        Err(_) => {
-            let normalized = normalize_domain(&lowered).into_owned();
-            (normalized.clone(), normalized)
-        }
-    };
-
-    let path = if path.is_empty() { "/" } else { path };
-    let url = go_lower(&format!("{scheme}://{folded}{path}")).into_owned();
-    let host_path = go_lower(&format!("{folded}{path}")).into_owned();
-    let folded_path = go_lower(path).into_owned();
-
-    let mut best: Option<(usize, usize)> = None;
-    let mut best_allow = false;
-    for (index, rule) in rules.iter().enumerate() {
-        if !rule.matches(&url, &host_path, &folded_path) {
-            continue;
-        }
-        let length = rule.match_len();
-        let better = match best {
-            None => true,
-            Some((best_length, _)) => {
-                length > best_length || (length == best_length && rule.allow && !best_allow)
-            }
-        };
-        if better {
-            best = Some((length, index));
-            best_allow = rule.allow;
-        }
-    }
-
-    match best {
-        Some((_, index)) => Decision {
-            matched: true,
-            blocked: !best_allow,
-            pattern: rules[index].pattern.clone(),
-            domain_host,
-        },
-        None => Decision {
-            matched: false,
-            blocked: false,
-            pattern: String::new(),
-            domain_host,
-        },
-    }
+    bridge::decide(rules, scheme, host, path)
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 mod bits;
+mod bridge;
 pub mod build;
 mod chain;
 mod key;

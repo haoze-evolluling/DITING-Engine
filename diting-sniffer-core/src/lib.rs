@@ -1,3 +1,4 @@
+mod bridge;
 mod ffi;
 pub mod http;
 mod name;
@@ -56,98 +57,7 @@ pub struct Sniffed {
     pub h2c: bool,
 }
 
-impl Sniffed {
-    fn unknown() -> Sniffed {
-        Sniffed {
-            kind: Kind::Unknown,
-            host: Vec::new(),
-            candidates: Vec::new(),
-            ech: false,
-            incomplete: false,
-            h2c: false,
-        }
-    }
-}
-
 /// Classifies one packet payload and extracts every hostname candidate.
 pub fn classify(data: &[u8]) -> Sniffed {
-    if data.len() >= 3 && data[0] == 0x16 && data[1] == 0x03 {
-        let (candidates, state) = parse_tls_server_names_state(data);
-        let names: Vec<String> = candidates.iter().map(str::to_owned).collect();
-        let host = names
-            .first()
-            .map_or_else(Vec::new, |name| name.as_bytes().to_vec());
-        return Sniffed {
-            kind: Kind::Tls,
-            host,
-            candidates: names,
-            ech: state == SniState::Ech,
-            incomplete: state == SniState::NeedMore,
-            h2c: false,
-        };
-    }
-    if http::looks_http_prefix(data) {
-        return classify_http(data);
-    }
-    Sniffed::unknown()
-}
-
-/// HTTP classification for payloads that begin like a request. The
-/// h2c marker is dropped from the candidates (it is not a hostname)
-/// but reported through `h2c`. A split request with a candidate, or
-/// one whose request line is visibly in progress, is `NeedMore` and
-/// `incomplete`; the caller waits for the rest instead of pinning a
-/// verdict on a fragment.
-fn classify_http(data: &[u8]) -> Sniffed {
-    if http::is_h2c_preface(data) {
-        // `:authority` is in an HPACK frame; nothing to judge here.
-        return Sniffed {
-            h2c: true,
-            ..Sniffed::unknown()
-        };
-    }
-    let (candidates, state) = http::parse_http_hosts_state(data);
-    match state {
-        HttpHostState::Found => {
-            let names: Vec<String> = candidates.iter().map(str::to_owned).collect();
-            let host = names
-                .first()
-                .map_or_else(Vec::new, |name| name.as_bytes().to_vec());
-            Sniffed {
-                kind: Kind::Http,
-                host,
-                candidates: names,
-                ech: false,
-                incomplete: false,
-                h2c: false,
-            }
-        }
-        HttpHostState::NeedMore => {
-            // Candidates collected so far ride along, and a payload
-            // whose request line already has a separator (or a
-            // candidate) is visibly an HTTP request in progress. A
-            // lone token could be any short alphabetic protocol, so it
-            // is reported without asking the caller to wait.
-            let in_progress = !candidates.is_empty()
-                || data
-                    .iter()
-                    .take(http::MAX_HTTP_HEAD)
-                    .any(|&byte| byte == b' ' || byte == b'\t');
-            if !in_progress {
-                return Sniffed::unknown();
-            }
-            let mut sniffed = Sniffed::unknown();
-            sniffed.incomplete = true;
-            sniffed.candidates = candidates.iter().map(str::to_owned).collect();
-            sniffed.host = sniffed
-                .candidates
-                .first()
-                .map_or_else(Vec::new, |name| name.as_bytes().to_vec());
-            if !sniffed.candidates.is_empty() {
-                sniffed.kind = Kind::Http;
-            }
-            sniffed
-        }
-        HttpHostState::None => Sniffed::unknown(),
-    }
+    bridge::classify(data)
 }

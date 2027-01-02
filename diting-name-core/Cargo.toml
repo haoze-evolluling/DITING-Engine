@@ -9,3 +9,4 @@ publish = false
 crate-type = ["lib"]
 
 [dependencies]
+diting-cpp-sys = { path = "../diting-cpp-sys" }

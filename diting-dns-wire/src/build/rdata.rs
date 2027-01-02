@@ -1,5 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use crate::bridge;
 use crate::build::name::NameWriter;
 use crate::build::types::{
     SVCB_KEY_ALPN, SVCB_KEY_DOHPATH, SVCB_KEY_IPV4HINT, SVCB_KEY_IPV6HINT,
@@ -87,100 +88,9 @@ impl RData {
     }
 
     pub fn encode(&self, names: &mut NameWriter, out: &mut Vec<u8>) -> bool {
-        match self {
-            RData::A(address) => out.extend_from_slice(&address.octets()),
-            RData::Aaaa(address) => out.extend_from_slice(&address.octets()),
-            RData::Cname(target) | RData::Ptr(target) | RData::Ns(target) => {
-                if !names.write_name(out, target) {
-                    return false;
-                }
-            }
-            RData::Soa {
-                mname,
-                rname,
-                serial,
-                refresh,
-                retry,
-                expire,
-                minimum,
-            } => {
-                if !names.write_name(out, mname) || !names.write_name(out, rname) {
-                    return false;
-                }
-                for value in [*serial, *refresh, *retry, *expire, *minimum] {
-                    out.extend_from_slice(&value.to_be_bytes());
-                }
-            }
-            RData::Mx {
-                preference,
-                exchange,
-            } => {
-                out.extend_from_slice(&preference.to_be_bytes());
-                if !names.write_name(out, exchange) {
-                    return false;
-                }
-            }
-            RData::Txt(strings) => {
-                for string in strings {
-                    if !write_character_string(out, string) {
-                        return false;
-                    }
-                }
-            }
-            RData::Srv {
-                priority,
-                weight,
-                port,
-                target,
-            } => {
-                out.extend_from_slice(&priority.to_be_bytes());
-                out.extend_from_slice(&weight.to_be_bytes());
-                out.extend_from_slice(&port.to_be_bytes());
-                if !names.write_name(out, target) {
-                    return false;
-                }
-            }
-            RData::Svcb(data) | RData::Https(data) => {
-                if !write_svcb(data, out) {
-                    return false;
-                }
-            }
-            RData::Hinfo { cpu, os } => {
-                if !write_character_string(out, cpu.as_bytes())
-                    || !write_character_string(out, os.as_bytes())
-                {
-                    return false;
-                }
-            }
-            RData::Caa { flags, tag, value } => {
-                out.push(*flags);
-                if !write_character_string(out, tag.as_bytes()) {
-                    return false;
-                }
-                out.extend_from_slice(value);
-            }
-            RData::Naptr {
-                order,
-                preference,
-                flags,
-                services,
-                regexp,
-                replacement,
-            } => {
-                out.extend_from_slice(&order.to_be_bytes());
-                out.extend_from_slice(&preference.to_be_bytes());
-                for value in [flags, services, regexp] {
-                    if !write_character_string(out, value.as_bytes()) {
-                        return false;
-                    }
-                }
-                if !crate::pack_name(replacement, out) {
-                    return false;
-                }
-            }
-            RData::Raw(data) => out.extend_from_slice(data),
-        }
-        true
+        let (ok, suffix) = bridge::rdata_encode(self, names.handle, out.len());
+        out.extend_from_slice(&suffix);
+        ok
     }
 }
 
@@ -218,18 +128,9 @@ impl SvcParam {
     }
 
     pub fn alpn(protocols: &[&str]) -> Result<Self, String> {
-        let mut value = Vec::new();
-        for protocol in protocols {
-            if protocol.is_empty() || protocol.len() > u8::MAX as usize {
-                return Err(format!(
-                    "ALPN protocol identifier must be 1..=255 bytes, got {}",
-                    protocol.len()
-                ));
-            }
-            value.push(protocol.len() as u8);
-            value.extend_from_slice(protocol.as_bytes());
-        }
-        Ok(Self::new(SVCB_KEY_ALPN, value))
+        bridge::svc_param_alpn(protocols).map_err(|length| {
+            format!("ALPN protocol identifier must be 1..=255 bytes, got {length}")
+        })
     }
 
     pub fn no_default_alpn() -> Self {
@@ -261,35 +162,5 @@ impl SvcParam {
     }
 }
 
-fn write_svcb(data: &SvcbRData, out: &mut Vec<u8>) -> bool {
-    out.extend_from_slice(&data.priority.to_be_bytes());
-    if !crate::pack_name(&data.target, out) {
-        return false;
-    }
-
-    let mut params: Vec<&SvcParam> = data.params.iter().collect();
-    params.sort_by_key(|param| param.key);
-    for pair in params.windows(2) {
-        if pair[0].key == pair[1].key {
-            return false;
-        }
-    }
-    for param in params {
-        if param.value.len() > u16::MAX as usize {
-            return false;
-        }
-        out.extend_from_slice(&param.key.to_be_bytes());
-        out.extend_from_slice(&(param.value.len() as u16).to_be_bytes());
-        out.extend_from_slice(&param.value);
-    }
-    true
-}
-
-fn write_character_string(out: &mut Vec<u8>, value: &[u8]) -> bool {
-    if value.len() > u8::MAX as usize {
-        return false;
-    }
-    out.push(value.len() as u8);
-    out.extend_from_slice(value);
-    true
-}
+#[allow(dead_code)]
+const _ALPN_KEY: u16 = SVCB_KEY_ALPN;

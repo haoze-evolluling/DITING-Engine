@@ -1,4 +1,4 @@
-use diting_go_compat::text::{go_lower, go_trim_space};
+use crate::bridge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchScope {
@@ -30,109 +30,15 @@ impl Rule {
 }
 
 pub fn normalize(kind: &str, pattern: &str) -> Option<Rule> {
-    let allow = match kind {
-        "block" => false,
-        "allow" => true,
-        _ => return None,
-    };
-    let lowered = go_lower(go_trim_space(pattern)).into_owned();
-    if lowered.contains("://")
-        && !lowered.starts_with("http://")
-        && !lowered.starts_with("https://")
-    {
-        return None;
-    }
-    let (scope, pattern) = if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        (MatchScope::Url, normalize_url_pattern(&lowered))
-    } else if lowered.starts_with('/') {
-        (MatchScope::Path, lowered)
-    } else {
-        (MatchScope::HostPath, normalize_host_path_pattern(&lowered))
-    };
-    if pattern.is_empty() {
-        return None;
-    }
-    Some(Rule {
-        allow,
-        pattern,
-        scope,
-    })
-}
-
-fn strip_trailing_dot(host: &str) -> &str {
-    host.strip_suffix('.').unwrap_or(host)
-}
-
-fn normalize_authority_pattern(authority: &str) -> String {
-    if authority.starts_with('[') {
-        return authority.to_string();
-    }
-    if let Some((host, port)) = authority.rsplit_once(':') {
-        if !host.contains(':') && !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
-        {
-            let stripped = strip_trailing_dot(host);
-            if stripped.len() != host.len() {
-                return format!("{stripped}:{port}");
-            }
-        }
-        return authority.to_string();
-    }
-    strip_trailing_dot(authority).to_string()
-}
-
-fn normalize_url_pattern(pattern: &str) -> String {
-    let Some((scheme, rest)) = pattern.split_once("://") else {
-        return pattern.to_string();
-    };
-    let (authority, suffix) = match rest.find('/') {
-        Some(index) => rest.split_at(index),
-        None => (rest, ""),
-    };
-    format!(
-        "{scheme}://{}{suffix}",
-        normalize_authority_pattern(authority)
-    )
-}
-
-fn normalize_host_path_pattern(pattern: &str) -> String {
-    match pattern.split_once('/') {
-        Some((authority, rest)) => {
-            format!("{}/{rest}", normalize_authority_pattern(authority))
-        }
-        None => normalize_authority_pattern(pattern),
-    }
+    bridge::normalize(kind, pattern)
 }
 
 pub fn normalize_all(rules: &[(String, String)]) -> Vec<Rule> {
-    rules
-        .iter()
-        .filter_map(|(kind, pattern)| normalize(kind, pattern))
-        .collect()
+    bridge::normalize_all(rules)
 }
 
 pub(crate) fn pattern_matches(pattern: &str, haystack: &str) -> bool {
-    if !pattern.contains('*') {
-        return haystack.starts_with(pattern);
-    }
-    let mut rest = haystack;
-    let mut segments = pattern.split('*');
-    let Some(first) = segments.next() else {
-        return true;
-    };
-    if !rest.starts_with(first) {
-        return false;
-    }
-    rest = &rest[first.len()..];
-    for segment in segments {
-        if segment.is_empty() {
-            continue;
-        }
-        let Some(index) = rest.find(segment) else {
-            return false;
-        };
-        rest = &rest[index + segment.len()..];
-    }
-    true
+    bridge::pattern_matches(pattern, haystack)
 }
 
 #[cfg(test)]

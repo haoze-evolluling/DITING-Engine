@@ -9,6 +9,7 @@
 //! Modifications: split out of the sniffer crate so the DNS wire
 //! parser can share one normalization; no behavior change.
 
+mod ffi;
 mod hostname;
 mod punycode;
 
@@ -26,13 +27,7 @@ pub const ECH_PUBLIC_NAMES: &[&str] = &["cloudflare-ech.com"];
 /// Case- and trailing-dot-insensitive; suffix impostors such as
 /// `cloudflare-ech.com.evil.com` do not match.
 pub fn is_ech_public_name(name: &str) -> bool {
-    let name = name.trim_end_matches('.');
-    ECH_PUBLIC_NAMES.iter().any(|&public| {
-        name.eq_ignore_ascii_case(public)
-            || (name.len() > public.len()
-                && name.as_bytes()[name.len() - public.len() - 1] == b'.'
-                && name[name.len() - public.len()..].eq_ignore_ascii_case(public))
-    })
+    crate::ffi::is_ech_public_name(name)
 }
 
 #[cfg(test)]
